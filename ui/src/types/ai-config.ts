@@ -30,9 +30,11 @@ export type AiProtocol =
   | 'anthropic'
   | 'gemini'
   | 'mistral'
+  | 'vibe'
   | 'openrouter'
   | 'morph'
-  | 'cohere';
+  | 'cohere'
+  | 'poolside';
 
 /**
  * Supported crawler protocols.

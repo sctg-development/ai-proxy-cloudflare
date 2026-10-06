@@ -1016,14 +1016,18 @@ export const Dashboard: React.FC = () => {
                     const parsedConfig = JSON.parse(content);
 
                     // Validate the schema
-                    if (!validateAiConfigSchema(parsedConfig)) {
-                      alert('Invalid configuration file. Please upload a valid AI configuration file.');
-                      return;
-                    }
+                     const validation = validateAiConfigSchema(parsedConfig);
+                     if (!validation.valid) {
+                       alert(
+                         `Invalid configuration file. Please fix the following ${validation.errors.length > 1 ? `${validation.errors.length} errors` : 'error'}:\n\n` +
+                         validation.errors.join('\n'),
+                       );
+                       return;
+                     }
 
                     // Merge with current config or replace?
                     if (confirm('Replace current configuration with the uploaded file?')) {
-                      stageConfig(parsedConfig);
+                       stageConfig(parsedConfig as AiConfig);
                     }
                   } catch (error) {
                     console.error('Error parsing configuration file:', error);

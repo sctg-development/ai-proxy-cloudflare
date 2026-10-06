@@ -20,7 +20,7 @@
  * File utility functions for handling file operations and formatting.
  */
 import type { PlaygroundFile } from '../../types/playground-types';
-import type { AiConfig, AiProtocol, CrawlerProtocol } from '../../types/ai-config';
+import type { AiProtocol, CrawlerProtocol } from '../../types/ai-config';
 
 /** Maximum size for inline base64 file payloads (8 MB). */
 export const MAX_CONTEXT_FILE_BYTES = 256 * 1024;
@@ -184,99 +184,200 @@ export const extractGeneratedFiles = (content: string) => {
   return files;
 };
 
+/** Result of validating an AI configuration file. */
+export interface AiConfigValidationResult {
+  /** True when the configuration matches the expected schema. */
+  valid: boolean;
+  /** Human-readable, path-precise descriptions of every validation problem found. */
+  errors: string[];
+}
+
+const VALID_PROTOCOLS: AiProtocol[] = [
+  'openai', 'groq', 'sambanova', 'anthropic', 'gemini',
+  'mistral','vibe', 'openrouter', 'morph', 'cohere', 'poolside'
+];
+const VALID_CRAWLER_PROTOCOLS: CrawlerProtocol[] = ['firecrawl', 'exa', 'scrapegraphai'];
+const VALID_KEY_TYPES = ['expired', 'free', 'paid', 'premium', 'unlimited'];
+const VALID_MODEL_USAGES = ['chat', 'embedding', 'transcription', 'tts', 'image-generation'];
+const VALID_INPUT_MODALITIES = ['text', 'image', 'audio', 'video'];
+const VALID_OUTPUT_MODALITIES = ['text', 'image', 'audio'];
+
+const enumMessage = (label: string, allowed: readonly string[]): string =>
+  `${label} must be one of: ${allowed.join(', ')}.`;
+
 /**
  * Validates that a parsed JSON object matches the expected AI configuration schema.
+ * Collects every problem found and reports it with a JSON path so the file can be fixed.
+ *
  * @param config - The parsed configuration object to validate.
- * @returns True if the configuration is valid, false otherwise.
+ * @returns A result object containing `valid` and a list of precise `errors`.
  */
-export const validateAiConfigSchema = (config: any): config is AiConfig => {
+export const validateAiConfigSchema = (config: any): AiConfigValidationResult => {
+  const errors: string[] = [];
+
   // Check basic structure
-  if (typeof config !== 'object' || config === null) return false;
-  if (typeof config.version !== 'number') return false;
-  if (typeof config.providers !== 'object' || config.providers === null) return false;
-  if (typeof config.crawlers !== 'object' || config.crawlers === null) return false;
+  if (typeof config !== 'object' || config === null) {
+    return { valid: false, errors: ['Configuration root must be a JSON object.'] };
+  }
+  if (typeof config.version !== 'number') {
+    errors.push('Root field "version" must be a number.');
+  }
+  if (typeof config.providers !== 'object' || config.providers === null) {
+    errors.push('Root field "providers" must be an object.');
+  }
+  if (typeof config.crawlers !== 'object' || config.crawlers === null) {
+    errors.push('Root field "crawlers" must be an object.');
+  }
+
+  const validateKey = (key: any, base: string) => {
+    if (typeof key !== 'object' || key === null) {
+      errors.push(`${base} must be an object.`);
+      return;
+    }
+    if (typeof key.key !== 'string' || !key.key.trim()) {
+      errors.push(`${base}.key must be a non-empty string.`);
+    }
+    if (key.owner !== undefined && typeof key.owner !== 'string') {
+      errors.push(`${base}.owner must be a string when provided.`);
+    }
+    if (key.type !== undefined && !VALID_KEY_TYPES.includes(key.type)) {
+      errors.push(enumMessage(`${base}.type`, VALID_KEY_TYPES));
+    }
+  };
+
+  const validateModel = (model: any, index: number, providerId: string) => {
+    const prefix = `providers["${providerId}"].models[${index}]`;
+    if (typeof model !== 'object' || model === null) {
+      errors.push(`${prefix} must be an object.`);
+      return;
+    }
+    if (typeof model.id !== 'string' || !model.id.trim()) {
+      errors.push(`${prefix}.id must be a non-empty string.`);
+    }
+    if (!VALID_MODEL_USAGES.includes(model.usage)) {
+      errors.push(enumMessage(`${prefix}.usage`, VALID_MODEL_USAGES));
+    }
+    if (typeof model.contextWindow !== 'number' || model.contextWindow <= 0) {
+      errors.push(`${prefix}.contextWindow must be a positive number.`);
+    }
+    if (typeof model.maxOutputTokens !== 'number' || model.maxOutputTokens < 0) {
+      errors.push(`${prefix}.maxOutputTokens must be a non-negative number.`);
+    }
+    if (model.tpmLimit !== null && (typeof model.tpmLimit !== 'number' || model.tpmLimit <= 0)) {
+      errors.push(`${prefix}.tpmLimit must be null or a positive number.`);
+    }
+    if (typeof model.priority !== 'number') {
+      errors.push(`${prefix}.priority must be a number.`);
+    }
+
+    if (model.tags !== undefined && (!Array.isArray(model.tags) || !model.tags.every((tag: any) => typeof tag === 'string'))) {
+      errors.push(`${prefix}.tags must be an array of strings.`);
+    }
+    if (model.gatewayPrefix !== undefined && typeof model.gatewayPrefix !== 'string') {
+      errors.push(`${prefix}.gatewayPrefix must be a string.`);
+    }
+    if (model.supportsImages !== undefined && typeof model.supportsImages !== 'boolean') {
+      errors.push(`${prefix}.supportsImages must be a boolean.`);
+    }
+    if (model.supportsPromptCache !== undefined && typeof model.supportsPromptCache !== 'boolean') {
+      errors.push(`${prefix}.supportsPromptCache must be a boolean.`);
+    }
+    if (model.supportsTools !== undefined && typeof model.supportsTools !== 'boolean') {
+      errors.push(`${prefix}.supportsTools must be a boolean.`);
+    }
+    if (model.supportsReasoning !== undefined && typeof model.supportsReasoning !== 'boolean') {
+      errors.push(`${prefix}.supportsReasoning must be a boolean.`);
+    }
+    if (model.inputModalities !== undefined && (!Array.isArray(model.inputModalities) || !model.inputModalities.every((modality: any) => VALID_INPUT_MODALITIES.includes(modality)))) {
+      errors.push(enumMessage(`${prefix}.inputModalities`, VALID_INPUT_MODALITIES));
+    }
+    if (model.outputModalities !== undefined && (!Array.isArray(model.outputModalities) || !model.outputModalities.every((modality: any) => VALID_OUTPUT_MODALITIES.includes(modality)))) {
+      errors.push(enumMessage(`${prefix}.outputModalities`, VALID_OUTPUT_MODALITIES));
+    }
+  };
 
   // Validate providers
-  for (const [providerId, provider] of Object.entries(config.providers)) {
-    if (typeof providerId !== 'string' || !providerId.trim()) return false;
+  if (config.providers && typeof config.providers === 'object') {
+    for (const [providerId, provider] of Object.entries(config.providers)) {
+      if (!providerId.trim()) {
+        errors.push(`providers["${providerId}"].id (provider key) must be a non-empty string.`);
+      }
 
-    // Check provider structure - use type assertion since we're validating
-    const providerObj = provider as any;
-    if (typeof providerObj !== 'object' || providerObj === null) return false;
+      if (typeof provider !== 'object' || provider === null) {
+        errors.push(`providers["${providerId}"] must be an object.`);
+        continue;
+      }
 
-    // Validate protocol
-    const validProtocols: AiProtocol[] = [
-      'openai', 'groq', 'sambanova', 'anthropic', 'gemini',
-      'mistral', 'openrouter', 'morph', 'cohere'
-    ];
-    if (!validProtocols.includes(providerObj.protocol as AiProtocol)) return false;
+      const providerObj = provider as any;
+      const base = `providers["${providerId}"]`;
 
-    // Validate endpoint
-    if (typeof providerObj.endpoint !== 'string' || !providerObj.endpoint.trim()) return false;
+      if (!VALID_PROTOCOLS.includes(providerObj.protocol)) {
+        errors.push(enumMessage(`${base}.protocol`, VALID_PROTOCOLS));
+      }
+      if (typeof providerObj.endpoint !== 'string' || !providerObj.endpoint.trim()) {
+        errors.push(`${base}.endpoint must be a non-empty string.`);
+      }
 
-    // Validate keys array
-    if (!Array.isArray(providerObj.keys)) return false;
-    for (const key of providerObj.keys) {
-      if (typeof key !== 'object' || key === null) return false;
-      if (typeof key.key !== 'string' || !key.key.trim()) return false;
-      if (key.owner !== undefined && typeof key.owner !== 'string') return false;
-      if (key.type !== undefined && !['expired', 'free', 'paid', 'premium', 'unlimited'].includes(key.type)) return false;
+      if (!Array.isArray(providerObj.keys)) {
+        errors.push(`${base}.keys must be an array.`);
+      } else {
+        providerObj.keys.forEach((key: any, index: number) => validateKey(key, `${base}.keys[${index}]`));
+      }
+
+      if (!Array.isArray(providerObj.models)) {
+        errors.push(`${base}.models must be an array.`);
+      } else {
+        providerObj.models.forEach((model: any, index: number) => validateModel(model, index, providerId));
+      }
+
+      // Optional provider fields
+      if (providerObj.gatewayEndpoint !== undefined && typeof providerObj.gatewayEndpoint !== 'string') {
+        errors.push(`${base}.gatewayEndpoint must be a string.`);
+      }
+      if (providerObj.gatewayModelPrefix !== undefined && typeof providerObj.gatewayModelPrefix !== 'string') {
+        errors.push(`${base}.gatewayModelPrefix must be a string.`);
+      }
+      if (providerObj.gatewayKey !== undefined && typeof providerObj.gatewayKey !== 'string') {
+        errors.push(`${base}.gatewayKey must be a string.`);
+      }
+      if (providerObj.modelCardEndpoint !== undefined && typeof providerObj.modelCardEndpoint !== 'string') {
+        errors.push(`${base}.modelCardEndpoint must be a string.`);
+      }
+      if (providerObj.userAgent !== undefined && typeof providerObj.userAgent !== 'string') {
+        errors.push(`${base}.userAgent must be a string.`);
+      }
     }
-
-    // Validate models array
-    if (!Array.isArray(providerObj.models)) return false;
-    for (const model of providerObj.models) {
-      if (typeof model !== 'object' || model === null) return false;
-      if (typeof model.id !== 'string' || !model.id.trim()) return false;
-      if (!['chat', 'embedding', 'transcription', 'tts', 'image-generation'].includes(model.usage)) return false;
-      if (typeof model.contextWindow !== 'number' || model.contextWindow <= 0) return false;
-      if (typeof model.maxOutputTokens !== 'number' || model.maxOutputTokens < 0) return false;
-      if (model.tpmLimit !== null && (typeof model.tpmLimit !== 'number' || model.tpmLimit <= 0)) return false;
-      if (typeof model.priority !== 'number') return false;
-
-      // Optional fields validation
-      if (model.tags !== undefined && (!Array.isArray(model.tags) || !model.tags.every((tag: any) => typeof tag === 'string'))) return false;
-      if (model.gatewayPrefix !== undefined && typeof model.gatewayPrefix !== 'string') return false;
-      if (model.supportsImages !== undefined && typeof model.supportsImages !== 'boolean') return false;
-      if (model.supportsPromptCache !== undefined && typeof model.supportsPromptCache !== 'boolean') return false;
-      if (model.supportsTools !== undefined && typeof model.supportsTools !== 'boolean') return false;
-      if (model.supportsReasoning !== undefined && typeof model.supportsReasoning !== 'boolean') return false;
-      if (model.inputModalities !== undefined && (!Array.isArray(model.inputModalities) || !model.inputModalities.every((modality: any) => ['text', 'image', 'audio', 'video'].includes(modality)))) return false;
-      if (model.outputModalities !== undefined && (!Array.isArray(model.outputModalities) || !model.outputModalities.every((modality: any) => ['text', 'image', 'audio'].includes(modality)))) return false;
-    }
-
-    // Optional provider fields
-    if (providerObj.gatewayEndpoint !== undefined && typeof providerObj.gatewayEndpoint !== 'string') return false;
-    if (providerObj.gatewayModelPrefix !== undefined && typeof providerObj.gatewayModelPrefix !== 'string') return false;
-    if (providerObj.gatewayKey !== undefined && typeof providerObj.gatewayKey !== 'string') return false;
-    if (providerObj.modelCardEndpoint !== undefined && typeof providerObj.modelCardEndpoint !== 'string') return false;
-    if (providerObj.userAgent !== undefined && typeof providerObj.userAgent !== 'string') return false;
   }
 
   // Validate crawlers
-  for (const [crawlerId, crawler] of Object.entries(config.crawlers)) {
-    if (typeof crawlerId !== 'string' || !crawlerId.trim()) return false;
+  if (config.crawlers && typeof config.crawlers === 'object') {
+    for (const [crawlerId, crawler] of Object.entries(config.crawlers)) {
+      if (!crawlerId.trim()) {
+        errors.push(`crawlers["${crawlerId}"].id (crawler key) must be a non-empty string.`);
+      }
 
-    // Check crawler structure - use type assertion since we're validating
-    const crawlerObj = crawler as any;
-    if (typeof crawlerObj !== 'object' || crawlerObj === null) return false;
+      if (typeof crawler !== 'object' || crawler === null) {
+        errors.push(`crawlers["${crawlerId}"] must be an object.`);
+        continue;
+      }
 
-    // Validate protocol
-    const validCrawlerProtocols: CrawlerProtocol[] = ['firecrawl', 'exa', 'scrapegraphai'];
-    if (!validCrawlerProtocols.includes(crawlerObj.protocol as CrawlerProtocol)) return false;
+      const crawlerObj = crawler as any;
+      const base = `crawlers["${crawlerId}"]`;
 
-    // Validate endpoint
-    if (typeof crawlerObj.endpoint !== 'string' || !crawlerObj.endpoint.trim()) return false;
+      if (!VALID_CRAWLER_PROTOCOLS.includes(crawlerObj.protocol)) {
+        errors.push(enumMessage(`${base}.protocol`, VALID_CRAWLER_PROTOCOLS));
+      }
+      if (typeof crawlerObj.endpoint !== 'string' || !crawlerObj.endpoint.trim()) {
+        errors.push(`${base}.endpoint must be a non-empty string.`);
+      }
 
-    // Validate keys array
-    if (!Array.isArray(crawlerObj.keys)) return false;
-    for (const key of crawlerObj.keys) {
-      if (typeof key !== 'object' || key === null) return false;
-      if (typeof key.key !== 'string' || !key.key.trim()) return false;
-      if (key.owner !== undefined && typeof key.owner !== 'string') return false;
-      if (key.type !== undefined && !['expired', 'free', 'paid', 'premium', 'unlimited'].includes(key.type)) return false;
+      if (!Array.isArray(crawlerObj.keys)) {
+        errors.push(`${base}.keys must be an array.`);
+      } else {
+        crawlerObj.keys.forEach((key: any, index: number) => validateKey(key, `${base}.keys[${index}]`));
+      }
     }
   }
 
-  return true;
+  return { valid: errors.length === 0, errors };
 };
