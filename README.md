@@ -288,6 +288,79 @@ curl -X GET https://ai-proxy.inet.pp.ua/ai.json \
 
 ---
 
+## 🐚 Shell Vault Helper (`scripts/shell_vault.sh`)
+
+A portable Bash/Zsh function to fetch and decrypt provider API keys from the vault directly in your terminal. Requires: `curl`, `openssl`, `jq`.
+
+### Quick Use (one-off)
+
+```bash
+export KEYPOOL_VAULT_URL="https://ai-proxy.inet.pp.ua/ai.json.enc"
+export KEYPOOL_LIVE_SECRET="your-bearer-token"   # same token you use in the UI
+PROVIDER=mistral bash scripts/shell_vault.sh
+# → sk-xxx,sk-yyy,sk-zzz
+```
+
+### Permanent Setup — Add to `.bashrc` or `.zshrc`
+
+```bash
+# ~/.bashrc  or  ~/.zshrc
+# ────────────────────────────────────────────────────────────────
+# keypool_fetch_keys — fetch comma-separated API keys for a provider
+# Usage:  PROVIDER=mistral keypool_fetch_keys
+# Requires: KEYPOOL_VAULT_URL, KEYPOOL_LIVE_SECRET exported in your shell
+# ────────────────────────────────────────────────────────────────
+keypool_fetch_keys() {
+  # Source the function definition (adjust path if needed)
+  source "$HOME/Development/ai-proxy-cloudflare/scripts/shell_vault.sh" 2>/dev/null \
+    || { echo "ERROR: shell_vault.sh not found" >&2; return 1; }
+  # Call the function (it reads PROVIDER from env)
+  keypool_fetch_keys
+}
+
+# Optional: default provider if you mostly use one
+export KEYPOOL_DEFAULT_PROVIDER="${KEYPOOL_DEFAULT_PROVIDER:-mistral}"
+
+# Convenience alias: mistral_keys → prints mistral keys
+alias mistral_keys='PROVIDER=mistral keypool_fetch_keys'
+```
+
+Then reload your shell:
+
+```bash
+source ~/.bashrc   # or: source ~/.zshrc
+```
+
+Now you can run:
+
+```bash
+# With default provider (mistral)
+mistral_keys
+
+# Or any provider explicitly
+PROVIDER=openai keypool_fetch_keys
+PROVIDER=anthropic keypool_fetch_keys
+```
+
+### Environment Variables
+
+| Variable | Required | Description |
+|----------|----------|-------------|
+| `KEYPOOL_VAULT_URL` | Yes | HTTPS URL returning `ai.json.enc` (e.g. `https://ai-proxy.inet.pp.ua/ai.json.enc`) |
+| `KEYPOOL_LIVE_SECRET` | Yes | Your Bearer token (same one used for UI login) — **also the AES-256-CBC decryption password** |
+| `PROVIDER` | Yes* | Provider key to extract (`mistral`, `openai`, `groq`, etc.) — pass inline or export |
+
+*Can be passed inline: `PROVIDER=mistral keypool_fetch_keys`
+
+### Security Notes
+
+- The token is passed via `curl -K -` (config on stdin) so it **never appears in `ps` output**.
+- Decryption uses `openssl -pass env:KEYPOOL_LIVE_SECRET` — the secret stays out of the command line.
+- The function prints **only the comma-separated keys to stdout**; errors go to stderr.
+- Store `KEYPOOL_LIVE_SECRET` in your shell RC file **only on trusted machines**; consider a password manager or `pass`/`op`/`1password` CLI for injection.
+
+---
+
 ## 👥 Multi-User & Multi-Vault Support (NEW in v3.0)
 
 ### Overview
