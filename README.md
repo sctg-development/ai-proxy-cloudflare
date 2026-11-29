@@ -290,7 +290,17 @@ curl -X GET https://ai-proxy.inet.pp.ua/ai.json \
 
 ## 🐚 Shell Vault Helper (`scripts/shell_vault.sh`)
 
-A portable Bash/Zsh function to fetch and decrypt provider API keys from the vault directly in your terminal. Requires: `curl`, `openssl`, `jq`.
+A portable Bash/Zsh script to fetch and decrypt provider API keys from the vault directly in your terminal. Requires: `curl`, `openssl`, `jq`.
+
+The script is meant to be **sourced**: it defines functions and does nothing else. The vault is downloaded and decrypted (PBKDF2, 100 000 iterations) **once**, then any number of providers can be extracted from it.
+
+| Function | Purpose |
+|----------|---------|
+| `keypool_export_keys p1 [p2 …]` | Fetch the vault **once** and export `<PROVIDER>_API_KEYS` (comma-separated) for each provider. Recommended for your RC file. |
+| `keypool_fetch_vault` | Download + decrypt the vault, print the JSON on stdout. |
+| `keypool_extract_keys <provider>` | Read the vault JSON on stdin (or `$KEYPOOL_VAULT_JSON`) and print the provider's keys. Expired keys are skipped, like the Worker does. |
+| `keypool_fetch_keys [provider]` | One-shot helper (fetch + extract). Provider is `$1` or `$PROVIDER`. One download **per call**. |
+| `get_random_api_key "$KEYS"` | Pick one random key from a comma-separated list. |
 
 ### Quick Use (one-off)
 
@@ -298,48 +308,47 @@ A portable Bash/Zsh function to fetch and decrypt provider API keys from the vau
 export KEYPOOL_VAULT_URL="https://ai-proxy.inet.pp.ua/ai.json.enc"
 export KEYPOOL_LIVE_SECRET="your-bearer-token"   # same token you use in the UI
 PROVIDER=mistral bash scripts/shell_vault.sh
-# → sk-xxx,sk-yyy,sk-zzz
+# → key1,key2,key3
 ```
 
 ### Permanent Setup — Add to `.bashrc` or `.zshrc`
 
 ```bash
 # ~/.bashrc  or  ~/.zshrc
-# ────────────────────────────────────────────────────────────────
-# keypool_fetch_keys — fetch comma-separated API keys for a provider
-# Usage:  PROVIDER=mistral keypool_fetch_keys
-# Requires: KEYPOOL_VAULT_URL, KEYPOOL_LIVE_SECRET exported in your shell
-# ────────────────────────────────────────────────────────────────
-keypool_fetch_keys() {
-  # Source the function definition (adjust path if needed)
-  source "$HOME/Development/ai-proxy-cloudflare/scripts/shell_vault.sh" 2>/dev/null \
-    || { echo "ERROR: shell_vault.sh not found" >&2; return 1; }
-  # Call the function (it reads PROVIDER from env)
-  keypool_fetch_keys
-}
+export KEYPOOL_VAULT_URL="https://ai-proxy.inet.pp.ua/ai.json.enc"
+export KEYPOOL_LIVE_SECRET="your-bearer-token"
 
-# Optional: default provider if you mostly use one
-export KEYPOOL_DEFAULT_PROVIDER="${KEYPOOL_DEFAULT_PROVIDER:-mistral}"
+# Define the functions (adjust the path if needed)
+source "$HOME/Development/ai-proxy-cloudflare/scripts/shell_vault.sh" \
+  || echo "ERROR: shell_vault.sh not found" >&2
 
-# Convenience alias: mistral_keys → prints mistral keys
-alias mistral_keys='PROVIDER=mistral keypool_fetch_keys'
+# ONE download + ONE decryption for all providers. Exports:
+# MISTRAL_API_KEYS, VIBE_API_KEYS, OPENROUTER_API_KEYS
+keypool_export_keys mistral vibe openrouter
 ```
 
-Then reload your shell:
+Then reload your shell (`source ~/.bashrc` or `source ~/.zshrc`).
+
+> ⚠️ **Do not** write your own wrapper function named `keypool_fetch_keys` or `get_random_api_key` that sources the script and then calls the function of the same name. If the sourced file does not redefine it (e.g. an outdated copy), the wrapper calls itself forever (`maximum nested function level reached`). Source the script directly, as above.
+>
+> Also avoid keeping a **copy** of the script in your home directory: it goes stale. Source it from the repository, or use a symlink.
+
+Notes:
+
+- `keypool_export_keys` must run in the **current shell**, not inside `$(...)`, otherwise the exports are lost with the subshell.
+- The exported variable name is the provider name uppercased, with characters other than `A-Z`/`0-9` replaced by `_` (e.g. `my-provider` → `MY_PROVIDER_API_KEYS`).
+- A provider that is missing or has only expired keys is reported on stderr and skipped; the others are still exported (return code `1`).
+- Opening a shell costs one HTTPS request; if the network is down, the variables are simply not set.
+
+### Fetching a single provider
 
 ```bash
-source ~/.bashrc   # or: source ~/.zshrc
-```
+PROVIDER=openai keypool_fetch_keys     # or: keypool_fetch_keys openai
 
-Now you can run:
-
-```bash
-# With default provider (mistral)
-mistral_keys
-
-# Or any provider explicitly
-PROVIDER=openai keypool_fetch_keys
-PROVIDER=anthropic keypool_fetch_keys
+# Several providers without keypool_export_keys: download once, extract many
+VAULT=$(keypool_fetch_vault)
+MISTRAL_API_KEYS=$(printf '%s' "$VAULT" | keypool_extract_keys mistral)
+GROQ_API_KEYS=$(printf '%s' "$VAULT" | keypool_extract_keys groq)
 ```
 
 ### Environment Variables
@@ -347,16 +356,30 @@ PROVIDER=anthropic keypool_fetch_keys
 | Variable | Required | Description |
 |----------|----------|-------------|
 | `KEYPOOL_VAULT_URL` | Yes | HTTPS URL returning `ai.json.enc` (e.g. `https://ai-proxy.inet.pp.ua/ai.json.enc`) |
-| `KEYPOOL_LIVE_SECRET` | Yes | Your Bearer token (same one used for UI login) — **also the AES-256-CBC decryption password** |
-| `PROVIDER` | Yes* | Provider key to extract (`mistral`, `openai`, `groq`, etc.) — pass inline or export |
+| `KEYPOOL_LIVE_SECRET` | Yes | Your Bearer token (same one used for UI login) — sent as `Authorization: Bearer` **and** used as the AES-256-CBC decryption password |
+| `PROVIDER` | Only for `keypool_fetch_keys` / direct execution without argument | Provider key to extract (`mistral`, `openai`, `groq`, etc.) |
 
-*Can be passed inline: `PROVIDER=mistral keypool_fetch_keys`
+> **Why the Bearer header matters:** the Worker re-encrypts the vault with the caller's token only when the request carries `Authorization: Bearer <token>`. Without it, it serves the legacy blob encrypted with the server-side `AI_JSON_CRYPTOKEN`, and decryption fails with `invalid secret or corrupted data`.
+
+### Random Key Selection
+
+`get_random_api_key` selects a random key from a comma-separated list (load balancing across several keys). It works the same in Bash and Zsh.
+
+```bash
+keypool_export_keys mistral
+echo "Random key: $(get_random_api_key "$MISTRAL_API_KEYS")"
+
+curl -X POST https://ai-proxy.inet.pp.ua/mistral/v1/chat/completions \
+  -H "Authorization: Bearer $(get_random_api_key "$MISTRAL_API_KEYS")" \
+  -d '{"model": "mistral-large", "messages": [...]}'
+```
 
 ### Security Notes
 
 - The token is passed via `curl -K -` (config on stdin) so it **never appears in `ps` output**.
 - Decryption uses `openssl -pass env:KEYPOOL_LIVE_SECRET` — the secret stays out of the command line.
-- The function prints **only the comma-separated keys to stdout**; errors go to stderr.
+- The functions print **only keys to stdout**; errors go to stderr. Never `echo` `KEYPOOL_LIVE_SECRET`.
+- `keypool_export_keys` clears the decrypted vault from memory once the variables are exported.
 - Store `KEYPOOL_LIVE_SECRET` in your shell RC file **only on trusted machines**; consider a password manager or `pass`/`op`/`1password` CLI for injection.
 
 ---
