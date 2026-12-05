@@ -1,0 +1,6 @@
+".env"                                           # Environment variables
+".wrangler"                               # GitHub copilot prompts
+".vscode"
+".dev.vars"
+"sample_request.sh"
+"sample_forwarded_request.sh"
