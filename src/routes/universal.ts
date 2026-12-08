@@ -31,7 +31,8 @@ import { getGroupVaultPassword, groupVaultKvKey, LEGACY_VAULT_KV_KEY } from '../
 import { recordError, recordQuotaObservation, recordUsage, recordUserUsage } from '../lib/usage-db';
 import { computeAffinityKey } from '../lib/affinity';
 import { isModelAllowed } from '../lib/model-access';
-import { KeyRotationLimitError, createRotationLimiter, looksRateLimited } from '../lib/rotation-limit';
+import { KeyRotationLimitError, MAX_KEY_ROTATIONS, createRotationLimiter, looksRateLimited } from '../lib/rotation-limit';
+import { loadVaultFast } from '../lib/fast-vault';
 import { decryptAiConfig } from '../lib/ai-enc';
 import { persistVaultForAccess } from '../lib/vaults';
 import { computeNextMistralReset, currentQuotaPeriodStart } from '../lib/quota';
@@ -58,6 +59,12 @@ interface VaultAccess {
 	scope: string;
 	/** Stats bucket in the usage Durable Object. */
 	statsUserId: string;
+	/**
+	 * Whether a KV copy of the decrypted vault may be kept for fast cold starts
+	 * (see lib/fast-vault.ts). False for per-user vaults, which are encrypted with
+	 * the USER's token and must not become readable with the server secret.
+	 */
+	allowFastCopy: boolean;
 }
 
 /**
@@ -78,6 +85,7 @@ async function resolveVaultAccess(
 			vaultPassword: await getGroupVaultPassword(env.AI_JSON_CRYPTOKEN, ctx.groupId, ctx.group),
 			scope: `group:${ctx.groupId}`,
 			statsUserId: `group:${ctx.groupId}`,
+			allowFastCopy: true,
 		};
 	}
 
@@ -89,6 +97,7 @@ async function resolveVaultAccess(
 			vaultPassword: env.AI_JSON_CRYPTOKEN,
 			scope: 'legacy',
 			statsUserId: bearerToken,
+			allowFastCopy: true,
 		};
 	}
 
@@ -99,7 +108,24 @@ async function resolveVaultAccess(
 		vaultPassword: bearerToken,
 		scope: `vault:${ctx.vaultId}`,
 		statsUserId: bearerToken,
+		allowFastCopy: false,
 	};
+}
+
+/**
+ * Decrypted vault of the caller via the cheap path (isolate memory, then KV fast
+ * copy, then PBKDF2 as a last resort). See lib/fast-vault.ts.
+ */
+function loadVaultForAccess(env: Env, access: VaultAccess, waitUntil?: (p: Promise<unknown>) => void) {
+	return loadVaultFast(
+		{
+			scope: access.scope,
+			ciphertext: access.encryptedVault,
+			password: access.vaultPassword,
+			allowKvCopy: access.allowFastCopy,
+		},
+		{ kv: env.KV_AI_PROXY, serverSecret: env.AI_JSON_CRYPTOKEN, waitUntil },
+	);
 }
 
 /** Best-effort extraction of an HTTP status from a provider error string. */
@@ -172,7 +198,7 @@ universal.get('/models', async (c) => {
 	}
 
 	try {
-		const vault = await decryptAiConfig(access.encryptedVault, access.vaultPassword);
+		const vault = await loadVaultForAccess(c.env, access, (p) => c.executionCtx.waitUntil(p));
 		const data = Object.entries(vault.providers).flatMap(([providerName, provider]) =>
 			provider.models
 				.filter((m) => !m.usage || m.usage === 'chat')
@@ -324,11 +350,18 @@ universal.post('/chat/completions', async (c) => {
 				providerId: 'keypoollive',
 				apiKey: 'auto',
 				options: {
+					// Cheap decrypted vault (SDK >= the release that adds loadVaultConfig).
+					loadVaultConfig: () => loadVaultForAccess(env, access, (p) => c.executionCtx.waitUntil(p)),
+					// Fallback for older SDKs, which ignore loadVaultConfig: they decrypt with PBKDF2.
 					loadVaultText: () => access.encryptedVault,
 					vaultSecret: access.vaultPassword,
 					scope: access.scope,
 					remoteStorage: false,
 					persistState: false,
+					// A request the provider refuses on every key must not walk the whole
+					// pool (CPU budget); and the vault comes from us, so no reload per failure.
+					maxKeyAttempts: MAX_KEY_ROTATIONS,
+					reloadVaultOnKeyError: false,
 					selectionStrategy: 'affinity',
 					affinityKey,
 				},

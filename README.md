@@ -349,6 +349,27 @@ curl https://<worker>/v1/keypool/universal/v1/chat/completions \
   -d '{"model":"mistral/devstral-latest","messages":[{"role":"user","content":"Hello"}]}'
 ```
 
+### CPU budget (Workers Free plan: 10 ms per request)
+
+A Workers **Free** account gives each request about **10 ms of CPU** (the Paid plan
+gives 30 s). Requests that exceed it are cut with `Error 1102: Worker exceeded
+resource limits`, which clients such as Tolgee report as a 503. Three things
+dominate this Worker's CPU, and the code addresses each:
+
+| Cost | Where it came from | Mitigation |
+| --- | --- | --- |
+| **~100-300 ms** | Decrypting the vault (OpenSSL blob, 100 000-iteration PBKDF2) on every *cold* isolate. | [src/lib/fast-vault.ts](src/lib/fast-vault.ts): a second copy of the decrypted vault in KV (`fastvault:<scope>`), AES-256-GCM under a key derived from `AI_JSON_CRYPTOKEN` with HKDF, validated by a hash of the source blob (any vault edit invalidates it). Isolate memory is checked first. Kept only for vaults the server secret already decrypts (legacy and groups); per-user vaults, encrypted with the user's own token, use memory only. The SDK receives it through `loadVaultConfig`. |
+| **~100 ms per failed key** | When a provider refuses a request on every key (a rate limit shared by all keys), the SDK used to walk the whole pool (28 keys for Mistral), reloading the vault each time. | [src/lib/rotation-limit.ts](src/lib/rotation-limit.ts) and the SDK options `maxKeyAttempts: 3` / `reloadVaultOnKeyError: false`: give up after 3 keys and return the provider's real error (HTTP 429 when it is a rate limit, 502 otherwise). |
+| **a few ms per 100 chunks** | Re-encoding every streamed chunk (long "reasoning" answers). | Not reducible here; prefer short answers or the Paid plan. |
+
+These changes make Free-plan failures much rarer but cannot make them impossible:
+a warm request still costs more than 10 ms. **If 1102 errors persist, the
+reliable fix is the Workers Paid plan** (USD 5 / month).
+
+The `loadVaultConfig`, `maxKeyAttempts` and `reloadVaultOnKeyError` options need
+the `@sctg/cline-llms` release that introduced them; older versions ignore them
+and fall back to PBKDF2 decryption.
+
 ### Prompt-cache friendly key selection (affinity)
 
 LLM providers cache prompt prefixes **per API key / organisation**. The SDK's
