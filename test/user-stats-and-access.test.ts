@@ -203,3 +203,41 @@ describe('users API: email, allowedModels, stats endpoint', () => {
     expect(badPeriod.status).toBe(400);
   });
 });
+
+describe('key rotation limit (protects the Worker CPU budget)', () => {
+  it('tolerates failures below the limit and gives up at the limit', async () => {
+    const { createRotationLimiter, KeyRotationLimitError } = await import('../src/lib/rotation-limit');
+    const onRotated = createRotationLimiter(3);
+    onRotated('first');
+    onRotated('second');
+    expect(() => onRotated('Rate limit exceeded (429)')).toThrow(KeyRotationLimitError);
+  });
+
+  it('carries the last provider error and the number of attempts', async () => {
+    const { createRotationLimiter, KeyRotationLimitError } = await import('../src/lib/rotation-limit');
+    const onRotated = createRotationLimiter(2);
+    onRotated('a');
+    try {
+      onRotated('429 Too Many Requests');
+      throw new Error('expected a throw');
+    } catch (err) {
+      expect(err).toBeInstanceOf(KeyRotationLimitError);
+      expect((err as InstanceType<typeof KeyRotationLimitError>).attempts).toBe(2);
+      expect((err as Error).message).toContain('429 Too Many Requests');
+    }
+  });
+
+  it('counts per request: a fresh limiter starts from zero', async () => {
+    const { createRotationLimiter } = await import('../src/lib/rotation-limit');
+    createRotationLimiter(2)('x');
+    expect(() => createRotationLimiter(2)('y')).not.toThrow();
+  });
+
+  it('recognises rate-limit style provider errors', async () => {
+    const { looksRateLimited } = await import('../src/lib/rotation-limit');
+    expect(looksRateLimited('Error 429: Rate limit exceeded')).toBe(true);
+    expect(looksRateLimited('Too many requests')).toBe(true);
+    expect(looksRateLimited('quota exhausted')).toBe(true);
+    expect(looksRateLimited('Model is not accessible with the current access profile')).toBe(false);
+  });
+});

@@ -31,6 +31,7 @@ import { getGroupVaultPassword, groupVaultKvKey, LEGACY_VAULT_KV_KEY } from '../
 import { recordError, recordQuotaObservation, recordUsage, recordUserUsage } from '../lib/usage-db';
 import { computeAffinityKey } from '../lib/affinity';
 import { isModelAllowed } from '../lib/model-access';
+import { KeyRotationLimitError, createRotationLimiter, looksRateLimited } from '../lib/rotation-limit';
 import { decryptAiConfig } from '../lib/ai-enc';
 import { persistVaultForAccess } from '../lib/vaults';
 import { computeNextMistralReset, currentQuotaPeriodStart } from '../lib/quota';
@@ -253,6 +254,10 @@ universal.post('/chat/completions', async (c) => {
 	let streamStartedAt = Date.now();
 	let firstTokenAt: number | null = null;
 
+	// Gives up after a few failed keys instead of walking the whole pool (see
+	// lib/rotation-limit.ts: that loop exhausts the Worker's CPU budget).
+	const limitRotations = createRotationLimiter();
+
 	const keypoolEventHandler = (event: KeypoolEvent) => {
 		switch (event.type) {
 			case 'key-selected':
@@ -296,6 +301,8 @@ universal.post('/chat/completions', async (c) => {
 						errorCode: extractErrorCode(event.error ?? ''),
 					}).catch((err) => console.error('universal error recording failed:', err)),
 				);
+				// May throw KeyRotationLimitError: it propagates out of the SDK stream.
+				limitRotations(event.error);
 				break;
 			case 'quota-exhausted-suspected':
 				c.executionCtx.waitUntil(
@@ -388,8 +395,11 @@ universal.post('/chat/completions', async (c) => {
 	} catch (err) {
 		const message = err instanceof Error ? err.message : String(err);
 		console.error(`universal completion failed (${providerName}):`, message);
-		const { body } = openAiError(message, 'upstream_error', 502);
-		return c.json(body, { status: 502 });
+		// A request refused on several keys because of the provider's rate/token
+		// limits is the client's to retry later: answer 429, not a generic 502.
+		const status = err instanceof KeyRotationLimitError && looksRateLimited(err.upstreamError) ? 429 : 502;
+		const { body } = openAiError(message, status === 429 ? 'rate_limit_error' : 'upstream_error', status);
+		return c.json(body, { status: status as 429 | 502 });
 	}
 });
 
