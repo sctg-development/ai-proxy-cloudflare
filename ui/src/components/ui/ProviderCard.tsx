@@ -64,8 +64,10 @@ interface ProviderCardProps {
   onDeleteSelectedModels: (ids: string[]) => void;
   /** Called when the user asks the UI to reload models from the provider API. */
   onRefreshModels: () => void;
-  /** Called when the user asks to reload only free models (OpenRouter only). */
+  /** Called when the user asks to reload only free models (OpenRouter, NVIDIA). */
   onRefreshFreeModels?: () => void;
+  /** True when this provider supports the "Refresh free from API" action. */
+  canRefreshFreeModels?: boolean;
   /** Called when the user asks to reload only latest models (Mistral only). */
   onRefreshLatestModels?: () => void;
   /** Called when the user asks to test all keys for quota exhaustion (Mistral only). */
@@ -117,6 +119,7 @@ export const ProviderCard: React.FC<ProviderCardProps> = ({
   onDeleteSelectedModels,
   onRefreshModels,
   onRefreshFreeModels,
+  canRefreshFreeModels,
   onRefreshLatestModels,
   onTestQuotaKeys,
   canRefreshModels,
@@ -260,7 +263,7 @@ export const ProviderCard: React.FC<ProviderCardProps> = ({
                 <DownloadCloud className="mr-2 h-3.5 w-3.5" />
                 Refresh from API
               </Button>
-              {id === 'openrouter' && onRefreshFreeModels && (
+              {canRefreshFreeModels && onRefreshFreeModels && (
                 <Button
                   size="sm"
                   variant="tertiary"

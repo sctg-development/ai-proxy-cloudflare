@@ -323,8 +323,9 @@ export const CrawlerCard: React.FC<CrawlerCardProps> = ({
                      const keys = crawler.keys.map(k => k.key).join(',');
                      navigator.clipboard.writeText(keys).then(() => {
                        // Show feedback by temporarily changing the icon
+                       // activeElement is typed `Element | null`; only an HTMLElement has `.style`.
                        const button = document.activeElement;
-                       if (button) {
+                       if (button instanceof HTMLElement) {
                          button.style.opacity = '0.5';
                          setTimeout(() => {
                            button.style.opacity = '1';

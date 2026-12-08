@@ -20,6 +20,24 @@
 import { fileURLToPath } from 'node:url';
 import { defineConfig } from 'vitest/config';
 import { cloudflareTest } from '@cloudflare/vitest-pool-workers';
+import { resolveAiConfig } from './test/helpers/resolve-ai-config.mts';
+
+// Vault used by the integration tests: the live one when KEYPOOL_VAULT_URL +
+// KEYPOOL_LIVE_SECRET allow fetching it, ai.sample.json otherwise. Resolved
+// once, in Node, and exposed to the Workers-runtime tests as the virtual module
+// `virtual:test-ai-config` so the (secret) live vault never touches the disk.
+const { config: testAiConfig, source: testAiConfigSource } = await resolveAiConfig();
+console.log(`[tests] AI vault source: ${testAiConfigSource}`);
+
+const VIRTUAL_AI_CONFIG_ID = 'virtual:test-ai-config';
+const testAiConfigPlugin = {
+	name: 'test-ai-config',
+	resolveId: (id: string) => (id === VIRTUAL_AI_CONFIG_ID ? `\0${VIRTUAL_AI_CONFIG_ID}` : undefined),
+	load: (id: string) =>
+		id === `\0${VIRTUAL_AI_CONFIG_ID}`
+			? `export default ${JSON.stringify(testAiConfig)}; export const source = ${JSON.stringify(testAiConfigSource)};`
+			: undefined,
+};
 
 // Same vendor stubbing as wrangler.jsonc "alias" — the test bundler does not
 // read the wrangler alias map, so heavy Node-only providers are aliased here too.
@@ -45,6 +63,7 @@ export default defineConfig({
 		alias: stubbedModules.map((find) => ({ find, replacement: providerStub })),
 	},
 	plugins: [
+		testAiConfigPlugin,
 		cloudflareTest({
 			wrangler: { configPath: './wrangler.jsonc' },
 			miniflare: {

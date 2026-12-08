@@ -67,6 +67,8 @@ jobs:
         run: |
           cd ui
           export NODE_ENV=production
+          # UI only: no Worker / Cloudflare plugin (this job installs the UI deps only)
+          export UI_ONLY=1
           npx vite build --base="/${{ github.event.repository.name }}/"
         
       - name: Upload pages artifact

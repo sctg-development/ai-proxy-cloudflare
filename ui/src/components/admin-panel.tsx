@@ -22,10 +22,11 @@
 
 import React, { useCallback, useEffect, useState } from 'react';
 import { Alert, Button, Chip, Form, Input, Label, TextField } from '@heroui/react';
-import { Copy, Plus, RefreshCw, Shield, Trash2, UserPlus, Users } from 'lucide-react';
+import { Copy, Mail, Pencil, Plus, RefreshCw, Shield, Trash2, UserPlus, Users } from 'lucide-react';
 
 import { useAi } from '../hooks/use-ai';
 import { ApiService, type GroupMember, type GroupSummary } from '../lib/api';
+import { ModelAllowListEditor, describeAllowList } from './ui/ModelAllowListEditor';
 
 /** A freshly created or regenerated API key, shown to the user exactly once. */
 interface RevealedKey {
@@ -43,7 +44,7 @@ interface RevealedKey {
  * of their group. New/regenerated keys are shown once in an inline alert.
  */
 export const AdminPanel: React.FC = () => {
-  const { userContext } = useAi();
+  const { userContext, config } = useAi();
   const isSuperadmin = userContext?.role === 'superadmin';
 
   const [groups, setGroups] = useState<GroupSummary[]>([]);
@@ -56,6 +57,16 @@ export const AdminPanel: React.FC = () => {
   const [newGroupName, setNewGroupName] = useState('');
   const [newUsername, setNewUsername] = useState('');
   const [newUserRole, setNewUserRole] = useState<'admin' | 'user'>('user');
+  const [newUserEmail, setNewUserEmail] = useState('');
+  /** Username whose settings (email, model limits) are being edited, if any. */
+  const [editingUser, setEditingUser] = useState<string | null>(null);
+  /** Email draft of the member being edited. */
+  const [emailDraft, setEmailDraft] = useState('');
+  /** Whether the group-level model limits editor is open (superadmin). */
+  const [editingGroupLimits, setEditingGroupLimits] = useState(false);
+
+  /** `provider/*` quick-add suggestions built from the providers of the vault. */
+  const modelSuggestions = Object.keys(config?.providers ?? {}).map((id) => `${id}/*`);
 
   const reloadGroups = useCallback(async () => {
     try {
@@ -139,10 +150,13 @@ export const AdminPanel: React.FC = () => {
     const username = newUsername.trim();
     if (!username || !selectedGroupId) return;
     void run(async () => {
-      const created = await ApiService.createGroupUser(selectedGroupId, username, newUserRole);
+      const created = await ApiService.createGroupUser(selectedGroupId, username, newUserRole, undefined, {
+        email: newUserEmail.trim() || undefined,
+      });
       setRevealedKey({ username: created.username, key: created.key });
       setNewUsername('');
       setNewUserRole('user');
+      setNewUserEmail('');
       await reloadMembers(selectedGroupId);
       await reloadGroups();
     });
@@ -155,6 +169,40 @@ export const AdminPanel: React.FC = () => {
     void run(async () => {
       await ApiService.updateGroupUser(selectedGroupId, member.username, { role: nextRole });
       await reloadMembers(selectedGroupId);
+    });
+  };
+
+  /** Opens the settings editor of a member (email + model limits). */
+  const startEditingUser = (member: GroupMember) => {
+    setEditingUser(member.username);
+    setEmailDraft(member.email ?? '');
+  };
+
+  /** Saves a member's contact email (an empty value clears it). */
+  const handleSaveEmail = (member: GroupMember) => {
+    if (!selectedGroupId) return;
+    void run(async () => {
+      await ApiService.updateGroupUser(selectedGroupId, member.username, { email: emailDraft.trim() });
+      await reloadMembers(selectedGroupId);
+    });
+  };
+
+  /** Saves a member's model allow-list (`null` removes the restriction). */
+  const handleSaveUserModels = (member: GroupMember, allowedModels: string[] | null) => {
+    if (!selectedGroupId) return;
+    void run(async () => {
+      await ApiService.updateGroupUser(selectedGroupId, member.username, { allowedModels });
+      await reloadMembers(selectedGroupId);
+    });
+  };
+
+  /** Saves the group-level model allow-list that caps every member (superadmin). */
+  const handleSaveGroupModels = (allowedModels: string[] | null) => {
+    if (!selectedGroupId) return;
+    void run(async () => {
+      await ApiService.updateGroup(selectedGroupId, { allowedModels });
+      setEditingGroupLimits(false);
+      await reloadGroups();
     });
   };
 
@@ -284,6 +332,39 @@ export const AdminPanel: React.FC = () => {
         </section>
       )}
 
+      {/* ── Group-level model limits (superadmin only) ───────────── */}
+      {isSuperadmin && selectedGroup && (
+        <section>
+          <div className="mb-2 flex items-center justify-between">
+            <h2 className="flex items-center gap-2 text-lg font-semibold">
+              <Shield className="h-5 w-5" />
+              Model limits of {selectedGroup.name}
+            </h2>
+            {!editingGroupLimits && (
+              <Button size="sm" variant="ghost" onPress={() => setEditingGroupLimits(true)}>
+                <Pencil className="mr-1 h-4 w-4" />
+                Edit
+              </Button>
+            )}
+          </div>
+          <p className="mb-2 text-sm text-default-500">
+            Allowed for the whole group: <strong>{describeAllowList(selectedGroup.allowedModels)}</strong>. A member&apos;s
+            own list can only narrow it further.
+          </p>
+          {editingGroupLimits && (
+            <ModelAllowListEditor
+              key={selectedGroup.id}
+              value={selectedGroup.allowedModels}
+              suggestions={modelSuggestions}
+              isPending={busy}
+              hint="Applies to every member of the group. Only a superadmin can change it."
+              onSave={handleSaveGroupModels}
+              onCancel={() => setEditingGroupLimits(false)}
+            />
+          )}
+        </section>
+      )}
+
       {/* ── Members of the selected group ────────────────────────── */}
       {selectedGroup && (
         <section>
@@ -296,6 +377,10 @@ export const AdminPanel: React.FC = () => {
               <TextField value={newUsername} onChange={setNewUsername} name="username" isRequired>
                 <Label className="sr-only">Username</Label>
                 <Input placeholder="Username" className="w-40" />
+              </TextField>
+              <TextField value={newUserEmail} onChange={setNewUserEmail} name="email" type="email">
+                <Label className="sr-only">Email (optional)</Label>
+                <Input placeholder="Email (optional)" className="w-48" />
               </TextField>
               <select
                 value={newUserRole}
@@ -315,35 +400,79 @@ export const AdminPanel: React.FC = () => {
 
           <div className="grid gap-2">
             {members.map((member) => (
-              <div
-                key={member.username}
-                className="flex items-center justify-between rounded-lg border border-default-200 p-3"
-              >
-                <div className="flex items-center gap-3">
-                  <span className="font-medium">{member.username}</span>
-                  <Chip size="sm" color={member.role === 'user' ? 'default' : 'accent'}>
-                    {member.role}
-                  </Chip>
-                  {member.keyHint && (
-                    <code className="text-xs text-default-500">{member.keyHint}</code>
-                  )}
-                </div>
-                <div className="flex items-center gap-2">
-                  {member.role !== 'superadmin' && (
-                    <Button size="sm" variant="ghost" onPress={() => handleToggleRole(member)} isPending={busy}>
-                      {member.role === 'admin' ? 'Demote to user' : 'Promote to admin'}
+              <div key={member.username} className="rounded-lg border border-default-200 p-3">
+                <div className="flex items-center justify-between">
+                  <div className="flex flex-wrap items-center gap-3">
+                    <span className="font-medium">{member.username}</span>
+                    <Chip size="sm" color={member.role === 'user' ? 'default' : 'accent'}>
+                      {member.role}
+                    </Chip>
+                    {member.keyHint && (
+                      <code className="text-xs text-default-500">{member.keyHint}</code>
+                    )}
+                    <span className="flex items-center gap-1 text-sm text-default-500">
+                      <Mail className="h-3.5 w-3.5" />
+                      {member.email ?? 'no email'}
+                    </span>
+                    <Chip size="sm" color={member.allowedModels === null ? 'default' : 'accent'}>
+                      {describeAllowList(member.allowedModels)}
+                    </Chip>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      onPress={() => (editingUser === member.username ? setEditingUser(null) : startEditingUser(member))}
+                    >
+                      <Pencil className="mr-1 h-4 w-4" />
+                      {editingUser === member.username ? 'Close' : 'Edit'}
                     </Button>
-                  )}
-                  <Button size="sm" variant="ghost" onPress={() => handleRegenerateKey(member)} isPending={busy}>
-                    <RefreshCw className="mr-1 h-4 w-4" />
-                    New key
-                  </Button>
-                  {member.username !== userContext?.username && (
-                    <Button size="sm" variant="danger-soft" onPress={() => handleDeleteUser(member)} isPending={busy}>
-                      <Trash2 className="h-4 w-4" />
+                    {member.role !== 'superadmin' && (
+                      <Button size="sm" variant="ghost" onPress={() => handleToggleRole(member)} isPending={busy}>
+                        {member.role === 'admin' ? 'Demote to user' : 'Promote to admin'}
+                      </Button>
+                    )}
+                    <Button size="sm" variant="ghost" onPress={() => handleRegenerateKey(member)} isPending={busy}>
+                      <RefreshCw className="mr-1 h-4 w-4" />
+                      New key
                     </Button>
-                  )}
+                    {member.username !== userContext?.username && (
+                      <Button size="sm" variant="danger-soft" onPress={() => handleDeleteUser(member)} isPending={busy}>
+                        <Trash2 className="h-4 w-4" />
+                      </Button>
+                    )}
+                  </div>
                 </div>
+
+                {/* Settings editor: contact email + model allow-list */}
+                {editingUser === member.username && (
+                  <div className="mt-3 space-y-3 border-t border-default-200 pt-3">
+                    <div className="flex items-end gap-2">
+                      <TextField value={emailDraft} onChange={setEmailDraft} name={`email-${member.username}`} type="email">
+                        <Label className="text-sm">Contact email</Label>
+                        <Input placeholder="user@example.com" className="w-72" />
+                      </TextField>
+                      <Button size="sm" isPending={busy} onPress={() => handleSaveEmail(member)}>
+                        Save email
+                      </Button>
+                    </div>
+                    <div>
+                      <p className="mb-1 text-sm font-medium">Allowed models</p>
+                      <ModelAllowListEditor
+                        key={member.username}
+                        value={member.allowedModels}
+                        suggestions={modelSuggestions}
+                        isPending={busy}
+                        hint={
+                          selectedGroup.allowedModels !== null
+                            ? `The group already limits models to: ${describeAllowList(selectedGroup.allowedModels)}. This list can only narrow it.`
+                            : undefined
+                        }
+                        onSave={(list) => handleSaveUserModels(member, list)}
+                      />
+                    </div>
+                  </div>
+                )}
               </div>
             ))}
             {members.length === 0 && (

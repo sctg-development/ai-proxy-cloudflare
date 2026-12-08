@@ -53,6 +53,7 @@ import {
 import type { AiConfig, AiKey, AiModel } from '../types/ai-config';
 import {
   canDiscoverProviderModels,
+  canDiscoverFreeProviderModels,
   discoverProviderModels,
   maskApiKey,
   renumberPriorities,
@@ -436,8 +437,9 @@ export const Dashboard: React.FC = () => {
   };
 
   /**
-   * Refreshes only the free models (with ":free" in the name) for OpenRouter.
-   * Uses the same flow as refreshProviderModels but with the freeOnly flag.
+   * Refreshes only the free models of a provider that supports it:
+   * OpenRouter (ids containing ":free") and NVIDIA ("Free Endpoint" preview
+   * models). Uses the same flow as refreshProviderModels with the freeOnly flag.
    */
   const refreshProviderFreeModels = async (id: string) => {
     if (!activeConfig) return;
@@ -463,7 +465,7 @@ export const Dashboard: React.FC = () => {
       if (result.models.length === 0) {
         setModelSyncMessages((messages) => ({
           ...messages,
-          [id]: 'No free models (":free") found in the API response.',
+          [id]: 'No free models found in the API response.',
         }));
         return;
       }
@@ -1176,6 +1178,7 @@ export const Dashboard: React.FC = () => {
                     onDeleteSelectedModels={(modelIds) => deleteProviderModels(id, modelIds)}
                     onRefreshModels={() => refreshProviderModels(id)}
                     onRefreshFreeModels={() => refreshProviderFreeModels(id)}
+                    canRefreshFreeModels={canDiscoverFreeProviderModels(id, provider)}
                     onRefreshLatestModels={() => refreshProviderLatestModels(id)}
                     onTestQuotaKeys={id === 'mistral' ? () => testMistralQuotaKeys(id) : undefined}
                     canRefreshModels={canDiscoverProviderModels(id, provider)}

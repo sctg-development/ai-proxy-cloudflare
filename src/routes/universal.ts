@@ -28,7 +28,9 @@ import { createGateway } from "@sctg/cline-llms/worker";
 
 import { extractBearerToken, getUserContext, type UserContext } from '../lib/auth';
 import { getGroupVaultPassword, groupVaultKvKey, LEGACY_VAULT_KV_KEY } from '../lib/groups';
-import { recordError, recordQuotaObservation, recordUsage } from '../lib/usage-db';
+import { recordError, recordQuotaObservation, recordUsage, recordUserUsage } from '../lib/usage-db';
+import { computeAffinityKey } from '../lib/affinity';
+import { isModelAllowed } from '../lib/model-access';
 import { decryptAiConfig } from '../lib/ai-enc';
 import { persistVaultForAccess } from '../lib/vaults';
 import { computeNextMistralReset, currentQuotaPeriodStart } from '../lib/quota';
@@ -174,6 +176,8 @@ universal.get('/models', async (c) => {
 			provider.models
 				.filter((m) => !m.usage || m.usage === 'chat')
 				.filter(() => provider.keys.some((k) => k.type !== 'expired'))
+				// Hide models the caller is not allowed to use (user + group allow-lists).
+				.filter((m) => isModelAllowed(`${providerName}/${m.id}`, ctx.allowedModels, ctx.group?.allowedModels))
 				.map((m) => ({
 					id: `${providerName}/${m.id}`,
 					object: 'model',
@@ -224,6 +228,16 @@ universal.post('/chat/completions', async (c) => {
 		return c.json(body, { status: status as 400 });
 	}
 
+	// Enforce per-user / per-group model allow-lists before touching the vault.
+	if (!isModelAllowed(payload.model, ctx.allowedModels, ctx.group?.allowedModels)) {
+		const { body, status } = openAiError(
+			`Model '${payload.model}' is not allowed for this account`,
+			'model_not_allowed',
+			403,
+		);
+		return c.json(body, { status: status as 403 });
+	}
+
 	const access = await resolveVaultAccess(env, ctx, token);
 	if (!access) {
 		const { body, status } = openAiError('Vault not found for this account', 'invalid_request_error', 404);
@@ -233,6 +247,11 @@ universal.post('/chat/completions', async (c) => {
 	// Track the selected key so rotation errors can be attributed in the stats.
 	let lastKey: { keyHint: string; keyOwner: string } = { keyHint: 'unknown', keyOwner: 'unknown' };
 	const [providerName] = payload.model.split('/', 1);
+
+	// Timing for tokens/s statistics. `streamStartedAt` is set right before the
+	// upstream call; `firstTokenAt` is stamped by `withFirstTokenTiming` below.
+	let streamStartedAt = Date.now();
+	let firstTokenAt: number | null = null;
 
 	const keypoolEventHandler = (event: KeypoolEvent) => {
 		switch (event.type) {
@@ -249,6 +268,22 @@ universal.post('/chat/completions', async (c) => {
 						promptTokens: event.inputTokens,
 						completionTokens: event.outputTokens,
 					}).catch((err) => console.error('universal usage recording failed:', err)),
+				);
+				// Same event, attributed to the calling user (who calls which
+				// model, how many tokens, at what speed).
+				c.executionCtx.waitUntil(
+					recordUserUsage(env.USAGE_DO, access.statsUserId, {
+						username: ctx.username,
+						provider: event.providerName,
+						modelId: event.modelId,
+						promptTokens: event.inputTokens,
+						completionTokens: event.outputTokens,
+						cacheReadTokens: event.cacheReadTokens,
+						cacheWriteTokens: event.cacheWriteTokens,
+						// `usage-recorded` is emitted once the upstream stream is drained.
+						durationMs: Date.now() - streamStartedAt,
+						ttftMs: firstTokenAt === null ? undefined : firstTokenAt - streamStartedAt,
+					}).catch((err) => console.error('universal user usage recording failed:', err)),
 				);
 				break;
 			case 'key-rotated':
@@ -272,6 +307,10 @@ universal.post('/chat/completions', async (c) => {
 		}
 	};
 
+	// Prompt-cache affinity: requests sharing a cacheable prefix go to the same
+	// provider key (see lib/affinity.ts). Older SDK versions ignore these options.
+	const affinityKey = await computeAffinityKey(payload);
+
 	const gateway = createGateway({
 		providerConfigs: [
 			{
@@ -283,6 +322,8 @@ universal.post('/chat/completions', async (c) => {
 					scope: access.scope,
 					remoteStorage: false,
 					persistState: false,
+					selectionStrategy: 'affinity',
+					affinityKey,
 				},
 			},
 		],
@@ -293,6 +334,7 @@ universal.post('/chat/completions', async (c) => {
 	const completionId = `chatcmpl-${crypto.randomUUID().replace(/-/g, '')}`;
 
 	let events: AsyncIterable<import('@sctg/cline-llms').AgentModelEvent>;
+	streamStartedAt = Date.now();
 	try {
 		events = await gateway.stream({
 			providerId: 'keypoollive',
@@ -311,9 +353,22 @@ universal.post('/chat/completions', async (c) => {
 		return c.json(body, { status: status as 404 | 502 });
 	}
 
+	// Stamp the arrival of the first generated token (TTFT) without altering the stream.
+	const timedEvents = (async function* () {
+		for await (const event of events) {
+			if (
+				firstTokenAt === null &&
+				(event.type === 'text-delta' || event.type === 'reasoning-delta' || event.type === 'tool-call-delta')
+			) {
+				firstTokenAt = Date.now();
+			}
+			yield event;
+		}
+	})();
+
 	if (payload.stream) {
 		const sse = openAiSseStream(
-			events,
+			timedEvents,
 			payload.model,
 			completionId,
 			payload.stream_options?.include_usage ?? false,
@@ -328,7 +383,7 @@ universal.post('/chat/completions', async (c) => {
 	}
 
 	try {
-		const completion = await collectOpenAiCompletion(events, payload.model, completionId);
+		const completion = await collectOpenAiCompletion(timedEvents, payload.model, completionId);
 		return c.json(completion);
 	} catch (err) {
 		const message = err instanceof Error ? err.message : String(err);

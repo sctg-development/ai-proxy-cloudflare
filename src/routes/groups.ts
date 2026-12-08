@@ -31,6 +31,7 @@ import {
   saveGroups,
   slugifyGroupId,
 } from '../lib/groups';
+import { parseAllowedModels, parseEmail } from '../lib/model-access';
 import { invalidateVaultCache, saveGroupConfig } from '../lib/vaults';
 import type { AiConfig, GroupRecord, UserRecord, UserRole } from '../types/ai-config';
 
@@ -94,6 +95,7 @@ groups.get('/', async (c) => {
       createdAt: group.createdAt,
       createdBy: group.createdBy,
       legacy: group.legacy ?? false,
+      allowedModels: group.allowedModels ?? null,
       memberCount: memberCounts[groupId] ?? 0,
     }));
 
@@ -165,6 +167,58 @@ groups.post('/', async (c) => {
     name,
     seededFromByok: !!byokTemplate,
   });
+});
+
+/**
+ * PATCH /v1/groups/:groupId
+ *
+ * Update a group's settings (superadmin only).
+ * Body: { name?, allowedModels? } where `allowedModels` is a list of glob
+ * patterns on `<provider>/<modelId>` (null removes the restriction, [] denies
+ * everything). It caps every member's own list: the effective rule is
+ * group AND user. Reserved to superadmins so a group admin cannot widen it.
+ */
+groups.patch('/:groupId', async (c) => {
+  const ctx = c.get('userContext');
+  if (ctx.role !== 'superadmin') {
+    return c.json({ error: 'superadmin role required' }, { status: 403 });
+  }
+
+  const groupId = c.req.param('groupId');
+  const allGroups = await loadGroups(c.env.KV_AI_PROXY);
+  const group = allGroups[groupId];
+  if (!group) {
+    return c.json({ error: `Group '${groupId}' not found` }, { status: 404 });
+  }
+
+  let body: { name?: string; allowedModels?: string[] | null };
+  try {
+    body = await c.req.json();
+  } catch {
+    return c.json({ error: 'Invalid JSON payload' }, { status: 400 });
+  }
+
+  if (body.name !== undefined) {
+    const name = String(body.name).trim();
+    if (!name) {
+      return c.json({ error: "'name' cannot be empty" }, { status: 400 });
+    }
+    group.name = name;
+  }
+
+  if (body.allowedModels !== undefined) {
+    const allowed = parseAllowedModels(body.allowedModels);
+    if (allowed.error) {
+      return c.json({ error: allowed.error }, { status: 400 });
+    }
+    if (allowed.value) group.allowedModels = allowed.value;
+    else delete group.allowedModels;
+  }
+
+  allGroups[groupId] = group;
+  await saveGroups(c.env.KV_AI_PROXY, allGroups);
+
+  return c.json({ ok: true, id: groupId, name: group.name, allowedModels: group.allowedModels ?? null });
 });
 
 /**
@@ -242,6 +296,8 @@ groups.get('/:groupId/users', async (c) => {
       username,
       owner: record.owner || username,
       role: record.role || 'user',
+      email: record.email ?? null,
+      allowedModels: record.allowedModels ?? null,
       keyHint: maskKey(record.key),
     }));
 
@@ -267,7 +323,7 @@ groups.post('/:groupId/users', async (c) => {
     return c.json({ error: `Group '${groupId}' not found` }, { status: 404 });
   }
 
-  let body: { username?: string; key?: string; role?: UserRole; owner?: string };
+  let body: { username?: string; key?: string; role?: UserRole; owner?: string; email?: string; allowedModels?: string[] };
   try {
     body = await c.req.json();
   } catch {
@@ -277,6 +333,12 @@ groups.post('/:groupId/users', async (c) => {
   const username = body.username?.trim();
   if (!username) {
     return c.json({ error: "'username' is required" }, { status: 400 });
+  }
+
+  const email = parseEmail(body.email);
+  const allowed = parseAllowedModels(body.allowedModels);
+  if (email.error || allowed.error) {
+    return c.json({ error: email.error ?? allowed.error }, { status: 400 });
   }
 
   const role: UserRole = body.role ?? 'user';
@@ -302,6 +364,8 @@ groups.post('/:groupId/users', async (c) => {
     owner: body.owner || username,
     role,
     groupId,
+    ...(email.value ? { email: email.value } : {}),
+    ...(allowed.value ? { allowedModels: allowed.value } : {}),
   };
   users[username] = record;
   await c.env.KV_AI_PROXY.put('users', JSON.stringify(users));
@@ -329,7 +393,7 @@ groups.put('/:groupId/users/:username', async (c) => {
     return c.json({ error: `User '${username}' not found in group '${groupId}'` }, { status: 404 });
   }
 
-  let body: { key?: string; role?: UserRole; owner?: string; regenerateKey?: boolean };
+  let body: { key?: string; role?: UserRole; owner?: string; regenerateKey?: boolean; email?: string | null; allowedModels?: string[] | null };
   try {
     body = await c.req.json();
   } catch {
@@ -369,6 +433,26 @@ groups.put('/:groupId/users/:username', async (c) => {
     record.owner = body.owner;
   }
 
+  // email: omit = unchanged, ''/null = clear, string = set.
+  const email = parseEmail(body.email);
+  if (email.error) {
+    return c.json({ error: email.error }, { status: 400 });
+  }
+  if (email.value !== undefined) {
+    if (email.value) record.email = email.value;
+    else delete record.email;
+  }
+
+  // allowedModels: omit = unchanged, null = remove restriction, [] = deny all.
+  if (body.allowedModels !== undefined) {
+    const allowed = parseAllowedModels(body.allowedModels);
+    if (allowed.error) {
+      return c.json({ error: allowed.error }, { status: 400 });
+    }
+    if (allowed.value) record.allowedModels = allowed.value;
+    else delete record.allowedModels;
+  }
+
   users[username] = record;
   await c.env.KV_AI_PROXY.put('users', JSON.stringify(users));
 
@@ -377,6 +461,8 @@ groups.put('/:groupId/users/:username', async (c) => {
     username,
     groupId,
     role: record.role || 'user',
+    email: record.email ?? null,
+    allowedModels: record.allowedModels ?? null,
     ...(newKey ? { key: newKey } : {}),
   });
 });

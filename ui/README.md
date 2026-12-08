@@ -247,26 +247,25 @@ const fetchUserContext = async () => {
 ### Local Development
 
 ```bash
-# Start both backend and frontend
-cd ..
-npm run dev  # Backend (Worker)
-cd ui
-npm run dev  # Frontend (UI)
+# From the project root: starts the UI (HMR) and the Worker (live reload)
+# together on http://localhost:3000, through the Cloudflare Vite plugin.
+npm run dev
 ```
+
+You can also run `npm run dev` from `ui/`; it is the same server. See the root
+README ("Start the local dev server") for details.
 
 ### Building for Production
 
 ```bash
-# Build UI
-npm run build
+# From the project root: builds the UI and the Worker together
+npm run build            # -> ui/dist/client + ui/dist/worker
 
-# Build Worker
-cd ..
-npm run build
-
-# Deploy
+# Build and deploy
 npm run deploy
 ```
+
+`UI_ONLY=1 npm run build` (in `ui/`) builds the static UI alone into `ui/dist`.
 
 ### Testing
 

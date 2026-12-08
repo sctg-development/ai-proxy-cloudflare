@@ -29,6 +29,7 @@ import { cors } from "hono/cors";
 
 import { decryptAiConfig, encryptVault } from "./lib/ai-enc";
 import { validateUserKey, extractBearerToken, getUserContext, isAdminRole, type UserContext } from "./lib/auth";
+import { isModelAllowed, parseAllowedModels, parseEmail } from "./lib/model-access";
 import { forwardToCfAiGateway, detectProvider } from "./lib/gateway";
 import { checkBalance, deductBalance } from "./lib/balance";
 import {
@@ -52,6 +53,7 @@ import {
 	recordUsage,
 	recordError,
 	getUsageStats,
+	getUserUsageStats,
 	getErrorStats,
 	purge,
 	getFileSizeBytes,
@@ -465,6 +467,8 @@ app.get("/v1/users", async (c) => {
 			vaultId: record.vaultId || (record.groupId ? `group:${record.groupId}` : 'legacy'),
 			groupId: record.groupId ?? null,
 			role: record.role || 'user',
+			email: record.email ?? null,
+			allowedModels: record.allowedModels ?? null,
 			keyHint: record.key ? `***${record.key.slice(-4)}` : null,
 		}));
 
@@ -500,6 +504,12 @@ app.post("/v1/users", async (c) => {
 		return c.json({ error: "username and password are required" }, { status: 400 });
 	}
 
+	const email = parseEmail(body.email);
+	const allowed = parseAllowedModels(body.allowedModels);
+	if (email.error || allowed.error) {
+		return c.json({ error: email.error ?? allowed.error }, { status: 400 });
+	}
+
 	// Check if user already exists
 	const users: Record<string, any> = await c.env.KV_AI_PROXY.get('users', 'json') || {};
 	if (users[username]) {
@@ -523,6 +533,8 @@ app.post("/v1/users", async (c) => {
 			owner: username,
 			vaultId,
 			role: role || 'user',
+			...(email.value ? { email: email.value } : {}),
+			...(allowed.value ? { allowedModels: allowed.value } : {}),
 		};
 		await c.env.KV_AI_PROXY.put('users', JSON.stringify(users));
 
@@ -827,6 +839,56 @@ app.get("/v1/keypool/stats", async (c) => {
 	const granularity = c.req.query("granularity") as Granularity | undefined;
 	const stats = await getUsageStats(env.USAGE_DO, userId, period, granularity);
 	return c.json({ object: "list", data: stats });
+});
+
+/**
+ * GET /v1/keypool/stats/users
+ *
+ * Per-user, per-model usage: tokens in/out, cache tokens, request count,
+ * average generation speed (tokens/s) and average time to first token.
+ * Only requests served through /v1/keypool/universal are attributed to a user.
+ *
+ * Query params:
+ *   - period (hour|day|week|month, default: day)
+ *   - granularity (hour|day|week|month, optional; defaults to period)
+ *   - username (optional; admins only — regular users always get their own rows)
+ *
+ * Scope: a regular user sees only their own usage; an admin sees every member
+ * of their group; the legacy master token sees its own stats bucket.
+ *
+ * ```bash
+ * curl "https://your-worker-url/v1/keypool/stats/users?period=week&granularity=day" \
+ *      -H "Authorization: Bearer <user-token>"
+ * ```
+ */
+app.get("/v1/keypool/stats/users", async (c) => {
+	const env = c.env;
+	const token = extractBearerToken(c.req.header("Authorization") || null);
+	const ctx = await getUserContext(env.KV_AI_PROXY, token, env.AI_JSON_CRYPTOKEN);
+	if (!ctx || !token) {
+		return c.json({ error: "Unauthorized" }, { status: 401 });
+	}
+
+	const periods = ["hour", "day", "week", "month"];
+	const period = c.req.query("period") ?? "day";
+	const granularity = c.req.query("granularity");
+	if (!periods.includes(period) || (granularity && !periods.includes(granularity))) {
+		return c.json({ error: "period/granularity must be one of hour|day|week|month" }, { status: 400 });
+	}
+
+	// Same bucket selection as the universal endpoint (see resolveVaultAccess).
+	const statsId = ctx.groupId ? `group:${ctx.groupId}` : token;
+	// Non-admins are pinned to their own rows whatever the query says.
+	const username = isAdminRole(ctx.role) ? c.req.query("username") : ctx.username;
+
+	const data = await getUserUsageStats(
+		env.USAGE_DO,
+		statsId,
+		period as UsagePeriod,
+		granularity as Granularity | undefined,
+		username,
+	);
+	return c.json({ object: "list", data });
 });
 
 /**
@@ -1534,6 +1596,14 @@ app.post("*", async (c) => {
 			return c.json(
 				{ error: `Model '${String(payload.model)}' not found for provider '${providerKey}'` },
 				{ status: 404 },
+			);
+		}
+
+		// Enforce per-user / per-group model allow-lists (composite id `<provider>/<model>`).
+		if (!isModelAllowed(`${providerKey}/${selectedModel.id}`, ctx?.allowedModels, ctx?.group?.allowedModels)) {
+			return c.json(
+				{ error: `Model '${providerKey}/${selectedModel.id}' is not allowed for this account` },
+				{ status: 403 },
 			);
 		}
 

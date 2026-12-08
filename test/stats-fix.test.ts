@@ -1,57 +1,53 @@
-import { describe, it, expect, vi, beforeEach } from "vitest";
-import { getUsageStats } from "../src/lib/usage-db";
+import { describe, it, expect } from "vitest";
+import { env } from "cloudflare:test";
+
+import { getUsageStats, migrateUsageNdjson } from "../src/lib/usage-db";
+
+/**
+ * Regression tests for `getUsageStats` (records must be read back, grouped and
+ * summed correctly).
+ *
+ * They run against the real SQLite-backed `USAGE_DO` Durable Object. Two things
+ * made the previous version fail:
+ *   - it passed a hand-written KV mock, which no longer matches the storage
+ *     (Durable Objects), so every call silently returned `[]`;
+ *   - it hard-coded June 2026 timestamps, which fall outside the 30-day
+ *     "month" window as soon as the calendar moves on.
+ * Timestamps are therefore generated relative to "now".
+ */
+
+/** Start of the current UTC month, so generated timestamps never straddle a month boundary. */
+function startOfUtcMonthMs(now: number): number {
+  const d = new Date(now);
+  return Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), 1);
+}
+
+/** Serialise usage events as the NDJSON accepted by `migrateUsageNdjson`. */
+function ndjson(events: Array<Record<string, unknown>>): string {
+  return events.map((e) => JSON.stringify(e)).join("\n");
+}
 
 describe("getUsageStats bug fix", () => {
-  // Mock KV namespace
-  const mockData: Record<string, any> = {};
+  it("should correctly parse KV keys with format usage:userId:YYYY-MM-DDTHH:00", async () => {
+    const userId = "user-anonymized-1";
 
-  const mockKV: any = {
-    list: vi.fn(async ({ prefix }: { prefix: string }) => {
-      // Return mock keys that match the prefix
-      const keys = Object.keys(mockData).filter(key => key.startsWith(prefix));
-      return {
-        keys: keys.map(name => ({ name })),
-        list_complete: true
-      };
-    }),
-    get: vi.fn(async (key: string, type?: string) => {
-      if (type === "json") {
-        return mockData[key] ? JSON.parse(mockData[key]) : [];
-      }
-      return mockData[key] || null;
-    })
-  };
-
-  beforeEach(() => {
-    vi.resetAllMocks();
-    // Clear mock data
-    for (const key in mockData) {
-      delete mockData[key];
-    }
-  });
-
-    it("should correctly parse KV keys with format usage:userId:YYYY-MM-DDTHH:00", async () => {
-      const userId = "user-anonymized-1";
-
-      // Add test data - key format: usage:userId:2026-06-05T20:00
-      const testKey = `usage:${userId}:2026-06-05T20:00`;
-      mockData[testKey] = JSON.stringify([
+    await migrateUsageNdjson(
+      env.USAGE_DO,
+      userId,
+      ndjson([
         {
-          ts: 1780690689852,
+          ts: Date.now() - 60_000,
           provider: "cohere",
           modelId: "command-a-plus-05-2026",
           keyOwner: "user-anonymized@example.com",
           keyHint: "***hqCG26wf",
           promptTokens: 0,
-          completionTokens: 0
-        }
-      ]);
+          completionTokens: 0,
+        },
+      ]),
+    );
 
-    // Don't mock list directly - let it use the real mock implementation
-    // that reads from mockData
-
-    // Call getUsageStats with period=month
-    const result = await getUsageStats(mockKV, userId, "month");
+    const result = await getUsageStats(env.USAGE_DO, userId, "month");
 
     // Should return 1 record, not an empty array
     expect(result.length).toBe(1);
@@ -65,61 +61,35 @@ describe("getUsageStats bug fix", () => {
 
   it("should handle multiple records and aggregate correctly", async () => {
     const userId = "user-anonymized-2";
+    const now = Date.now();
+    // A second, earlier hour (clamped to this month) so the aggregation has to
+    // merge several hourly buckets into one monthly row.
+    const earlier = Math.max(now - 3 * 3_600_000, startOfUtcMonthMs(now));
 
-    // Add multiple test records
-    const testKey1 = `usage:${userId}:2026-06-05T20:00`;
-    mockData[testKey1] = JSON.stringify([
-      {
-        ts: 1780690689852,
-        provider: "cohere",
-        modelId: "command-a-plus-05-2026",
-        keyOwner: "user-anonymized@example.com",
-        keyHint: "key1",
-        promptTokens: 100,
-        completionTokens: 50
-      },
-      {
-        ts: 1780690689853,
-        provider: "cohere",
-        modelId: "command-a-plus-05-2026",
-        keyOwner: "user-anonymized@example.com",
-        keyHint: "key1",
-        promptTokens: 200,
-        completionTokens: 100
-      }
-    ]);
+    await migrateUsageNdjson(
+      env.USAGE_DO,
+      userId,
+      ndjson([
+        { ts: now - 2000, provider: "cohere", modelId: "command-a-plus-05-2026", keyOwner: "user-anonymized@example.com", keyHint: "key1", promptTokens: 100, completionTokens: 50 },
+        { ts: now - 1000, provider: "cohere", modelId: "command-a-plus-05-2026", keyOwner: "user-anonymized@example.com", keyHint: "key1", promptTokens: 200, completionTokens: 100 },
+        { ts: earlier, provider: "mistral", modelId: "mistral-medium-latest", keyOwner: "user-anonymized@example.com", keyHint: "key2", promptTokens: 50, completionTokens: 25 },
+      ]),
+    );
 
-    const testKey2 = `usage:${userId}:2026-06-06T10:00`;
-    mockData[testKey2] = JSON.stringify([
-      {
-        ts: 1780690689854,
-        provider: "mistral",
-        modelId: "mistral-medium-latest",
-        keyOwner: "user-anonymized@example.com",
-        keyHint: "key2",
-        promptTokens: 50,
-        completionTokens: 25
-      }
-    ]);
-
-    // Don't mock list directly - let it use the real mock implementation
-    // that reads from mockData
-
-    // Call getUsageStats with period=month
-    const result = await getUsageStats(mockKV, userId, "month");
+    const result = await getUsageStats(env.USAGE_DO, userId, "month");
 
     // Should return aggregated results
     expect(result.length).toBe(2);
 
     // Find the cohere record
-    const cohereRecord = result.find(r => r.provider === "cohere");
+    const cohereRecord = result.find((r) => r.provider === "cohere");
     expect(cohereRecord).toBeDefined();
     expect(cohereRecord?.promptTokens).toBe(300); // 100 + 200
     expect(cohereRecord?.completionTokens).toBe(150); // 50 + 100
     expect(cohereRecord?.requestCount).toBe(2);
 
     // Find the mistral record
-    const mistralRecord = result.find(r => r.provider === "mistral");
+    const mistralRecord = result.find((r) => r.provider === "mistral");
     expect(mistralRecord).toBeDefined();
     expect(mistralRecord?.promptTokens).toBe(50);
     expect(mistralRecord?.completionTokens).toBe(25);

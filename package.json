@@ -6,17 +6,19 @@
   "author": "Ronan LE MEILLAT",
   "license": "AGPL-3.0-or-later",
   "scripts": {
-    "dev": "wrangler dev --port 8787 --inspector-port 9230",
-    "deploy": "wrangler deploy",
-    "build": "wrangler deploy --dry-run",
+    "predev": "node scripts/init-dev-kv.mjs",
+    "dev": "npm run dev --prefix ui",
+    "build": "npm run build --prefix ui",
+    "deploy": "npm run build && wrangler deploy --config ui/dist/worker/wrangler.json",
+    "deploy:dry-run": "npm run build && wrangler deploy --dry-run --config ui/dist/worker/wrangler.json",
     "test": "vitest",
     "test:e2e": "vitest --run test/keypool.universal.e2e.test.ts",
     "typegen": "wrangler types"
   },
   "dependencies": {
-    "@sctg/cline-llms": "^4.0.0-beta.20260805064650",
-    "@sctg/cline-sdk": "^4.0.0-beta.20260805064650",
-    "@sctg/cline-shared": "^4.0.0-beta.20260805064650",
+    "@sctg/cline-llms": "^4.0.0-beta.20261208074507",
+    "@sctg/cline-sdk": "^4.0.0-beta.20261208074507",
+    "@sctg/cline-shared": "^4.0.0-beta.20261208074507",
     "hono": "^4.13.24"
   },
   "devDependencies": {

@@ -38,6 +38,10 @@ export interface UserContext {
   groupId?: string;
   /** Human-readable name of the group the user belongs to. */
   groupName?: string;
+  /** Contact email of the user, when registered. */
+  email?: string;
+  /** Per-user model allow-list (glob patterns on `<provider>/<modelId>`); absent = unrestricted. */
+  allowedModels?: string[];
 }
 
 export interface GroupSummary {
@@ -53,6 +57,11 @@ export interface GroupSummary {
   legacy: boolean;
   /** Number of users in the group. */
   memberCount: number;
+  /**
+   * Model allow-list applied to every member (glob patterns on
+   * `<provider>/<modelId>`). `null` = no group-level restriction.
+   */
+  allowedModels: string[] | null;
 }
 
 export interface GroupMember {
@@ -64,6 +73,21 @@ export interface GroupMember {
   role: UserRole;
   /** Short hint identifying which API key the user holds, or null. */
   keyHint: string | null;
+  /** Contact email of the member, or null when none is registered. */
+  email: string | null;
+  /**
+   * The member's own model allow-list (glob patterns on `<provider>/<modelId>`).
+   * `null` = unrestricted, `[]` = no model allowed.
+   */
+  allowedModels: string[] | null;
+}
+
+/** Optional per-user settings accepted when creating or updating a group member. */
+export interface GroupUserSettings {
+  /** Contact email. When updating: `''` or `null` clears it. */
+  email?: string | null;
+  /** Model allow-list. When updating: `null` removes the restriction, `[]` denies every model. */
+  allowedModels?: string[] | null;
 }
 
 export interface QuotaObservation {
@@ -313,6 +337,24 @@ export const ApiService = {
   },
 
   /**
+   * Updates a group's settings (superadmin only).
+   *
+   * @param groupId - The ID of the group to update.
+   * @param update - `name` and/or `allowedModels` (`null` removes the group-level
+   *   restriction, `[]` denies every model). It caps every member's own list.
+   * @returns The group's name and allow-list after the update.
+   */
+  async updateGroup(
+    groupId: string,
+    update: { name?: string; allowedModels?: string[] | null },
+  ): Promise<{ id: string; name: string; allowedModels: string[] | null }> {
+    return this.request(`/v1/groups/${encodeURIComponent(groupId)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(update),
+    });
+  },
+
+  /**
    * Lists all members of a group.
    *
    * @param groupId - The ID of the group whose members to list.
@@ -332,6 +374,7 @@ export const ApiService = {
    * @param username - The username for the new member.
    * @param role - The member's role (`'admin'` or `'user'`).
    * @param key - Optional explicit API key; a random key is generated if omitted.
+   * @param settings - Optional contact email and model allow-list.
    * @returns An object with the username, role, and generated key.
    */
   async createGroupUser(
@@ -339,10 +382,18 @@ export const ApiService = {
     username: string,
     role: 'admin' | 'user',
     key?: string,
+    settings: GroupUserSettings = {},
   ): Promise<{ username: string; role: string; key: string }> {
     return this.request(`/v1/groups/${encodeURIComponent(groupId)}/users`, {
       method: 'POST',
-      body: JSON.stringify({ username, role, ...(key ? { key } : {}) }),
+      body: JSON.stringify({
+        username,
+        role,
+        ...(key ? { key } : {}),
+        ...(settings.email ? { email: settings.email } : {}),
+        // On creation `null` means "no restriction", which is the default: omit it.
+        ...(settings.allowedModels ? { allowedModels: settings.allowedModels } : {}),
+      }),
     });
   },
 
@@ -351,14 +402,21 @@ export const ApiService = {
    *
    * @param groupId - The ID of the group containing the member.
    * @param username - The username of the member to update.
-   * @param update - Partial update object with optional `role` and `regenerateKey` fields.
-   * @returns An object with the updated username, role, and new key (if regenerated).
+   * @param update - Partial update: `role`, `regenerateKey`, `email`, `allowedModels`.
+   *   Omitted fields are left unchanged.
+   * @returns An object with the updated username, role, settings, and new key (if regenerated).
    */
   async updateGroupUser(
     groupId: string,
     username: string,
-    update: { role?: 'admin' | 'user'; regenerateKey?: boolean },
-  ): Promise<{ username: string; role: string; key?: string }> {
+    update: { role?: 'admin' | 'user'; regenerateKey?: boolean } & GroupUserSettings,
+  ): Promise<{
+    username: string;
+    role: string;
+    key?: string;
+    email: string | null;
+    allowedModels: string[] | null;
+  }> {
     return this.request(
       `/v1/groups/${encodeURIComponent(groupId)}/users/${encodeURIComponent(username)}`,
       { method: 'PUT', body: JSON.stringify(update) },

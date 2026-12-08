@@ -68,10 +68,6 @@ jobs:
         run: npm install
         working-directory: ./ui
 
-      - name: Build UI
-        run: npx vite build --base="/"
-        working-directory: ./ui
-
       - name: Download shared .env artifact
         uses: actions/download-artifact@v5
         with:
@@ -100,6 +96,14 @@ jobs:
           CRYPTOKEN: ${{ secrets.CRYPTOKEN }}
         run: npx wrangler secret bulk < secrets.json
 
+      # UI + Worker are built together by Vite (@cloudflare/vite-plugin). This must
+      # run AFTER the decrypted production wrangler.jsonc is in place: the plugin
+      # snapshots it (routes, KV ids...) into ui/dist/worker/wrangler.json, which is
+      # what gets deployed below.
+      - name: Build UI and Worker
+        run: npx vite build --base="/"
+        working-directory: ./ui
+
       - name: Deploy Proxy Worker
         uses: cloudflare/wrangler-action@v3
         env:
@@ -110,3 +114,4 @@ jobs:
           apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           workingDirectory: .
+          command: deploy --config ui/dist/worker/wrangler.json

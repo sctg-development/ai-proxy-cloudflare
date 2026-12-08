@@ -4,7 +4,7 @@ set -euo pipefail
 
 ROOT_DIR=$(cd "$(dirname "$0")" && pwd)
 DEV_VARS_FILE=${DEV_VARS_FILE:-"$ROOT_DIR/.dev.vars"}
-PROXY=${PROXY:-"http://127.0.0.1:8787"}
+PROXY=${PROXY:-"http://127.0.0.1:3000"}
 
 if [[ ! -f "$DEV_VARS_FILE" ]]; then
   echo "ERROR: missing $DEV_VARS_FILE" >&2

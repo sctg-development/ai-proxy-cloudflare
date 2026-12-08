@@ -193,8 +193,29 @@ Provider-specific discovery behavior:
 | Gemini | `GET https://generativelanguage.googleapis.com/v1beta/models?key=...`. | `inputTokenLimit` and `outputTokenLimit` returned by Gemini. | `supportedGenerationMethods` containing embedding methods, or an embedding model ID, becomes `embedding`; other importable models are `chat`. |
 | Mistral | `GET https://api.mistral.ai/v1/models` with `Authorization: Bearer`. | `max_context_length`; if no separate output cap is returned, `maxOutputTokens` falls back to the context length because Mistral constrains prompt plus output to the model context. | Capability metadata and model IDs identify embedding models; other models are `chat`. |
 | OpenRouter | `GET https://openrouter.ai/api/v1/models?output_modalities=all` with `Authorization: Bearer`. | `top_provider.context_length` and `top_provider.max_completion_tokens`, falling back to top-level fields. | Architecture output modalities and IDs identify embeddings; other text-output models are `chat`. |
+| NVIDIA | `GET https://integrate.api.nvidia.com/v1/models` with `Authorization: Bearer`, **through the Worker CORS proxy** (`/v1/keypool/corsproxy`). | The list returns ids only (no limits). Models already in the vault **keep their metadata**; new ones get a context window of `0` (the sync message reminds you to set it). | Embedding IDs or catalogue labels become `embedding`; multimodal / reasoning labels set image input / `supportsReasoning`; rerankers and moderation models are skipped. |
 | OpenAI | `GET https://api.openai.com/v1/models` with `Authorization: Bearer`. | OpenAI's list endpoint returns only basic metadata, so recognized chat and embedding families are enriched from documented OpenAI model limits. Non-chat/non-embedding assets are skipped. | Embedding IDs become `embedding`; recognized GPT/o-series/open-weight IDs become `chat`. |
 | Morph | `GET https://api.morphllm.com/v1/models` with `Authorization: Bearer`. | Returned limit fields when present, otherwise Morph family defaults from the public model docs. | Morph embedding IDs become `embedding`; apply/general models are `chat`; rerank-only models are skipped. |
+
+#### "Refresh free from API" (OpenRouter and NVIDIA)
+
+Providers with a notion of free models get a second button, **Refresh free from
+API**, that synchronizes only those models. Like the regular refresh it adds
+new models and updates known ones, but it never deletes the other models of the
+provider.
+
+| Provider | What "free" means | How it is detected |
+| --- | --- | --- |
+| OpenRouter | Model ids containing `:free`. | Filter on the `/models` response. |
+| NVIDIA | The "Free Endpoint" (preview) models of [build.nvidia.com](https://build.nvidia.com/models?filters=nimType%3Anim_type_preview). | The NGC catalogue search API (`api.ngc.nvidia.com/v2/search/catalog/resources/ENDPOINT`, filter `nimType = nim_type_preview`) lists the free endpoints; they are matched, by normalised model name, against the ids returned by `/v1/models`. Free endpoints that are not callable through the OpenAI-compatible API (vision pipelines, bio models, rerankers…) have no match and are ignored. |
+
+The NVIDIA endpoints do not send CORS headers, so the browser reaches them
+through the Worker's `/v1/keypool/corsproxy` (authenticated with your vault
+session). The NGC catalogue API is an undocumented public API: if NVIDIA changes
+it, the free refresh fails with an explicit error and the regular refresh keeps
+working. The matching logic lives in
+[ui/src/lib/nvidia-catalog.ts](ui/src/lib/nvidia-catalog.ts) and is covered by
+`test/nvidia-catalog.test.ts`.
 
 The refresh request runs in the browser. If a provider blocks browser CORS for
 its model-list endpoint, the UI will show the provider error and leave the
@@ -327,6 +348,114 @@ curl https://<worker>/v1/keypool/universal/v1/chat/completions \
   -H "Content-Type: application/json" \
   -d '{"model":"mistral/devstral-latest","messages":[{"role":"user","content":"Hello"}]}'
 ```
+
+### Prompt-cache friendly key selection (affinity)
+
+LLM providers cache prompt prefixes **per API key / organisation**. The SDK's
+historical rotation (least-used key over 24h) scatters identical prefixes over
+every key, so cache hit rates stay low. `/universal` now passes
+`selectionStrategy: 'affinity'` and an `affinityKey` to the `keypoollive`
+provider:
+
+- `affinityKey` = short SHA-256 of the **cacheable prefix**: model id, tool names
+  and system prompt (or the first user message when there is no system prompt).
+  See [src/lib/affinity.ts](src/lib/affinity.ts). Requests sharing it go to the same key.
+- The SDK ranks keys with rendezvous hashing: removing a key (cooldown, quota,
+  expiry) only remaps the prefixes bound to it, every other prefix keeps its warm cache.
+- Failover is preserved: a key that failed during the current request is never
+  retried, and unhealthy / quota-exhausted keys are skipped.
+- Trade-off: a very hot prefix concentrates on one key. The SDK option
+  `affinityFanout` (default `1`) lets you spread load over the N best-ranked keys.
+
+> ⚠️ This requires the `@sctg/cline-llms` build that contains the
+> `selectionStrategy` option (branch `feat/keypoollive-affinity-selection` of
+> `TEA-ching/cline`). Older SDK versions silently ignore the options and keep the
+> previous least-used behaviour.
+
+---
+
+## 📊 Per-user statistics (`GET /v1/keypool/stats/users`)
+
+Requests served through `/v1/keypool/universal` are attributed to the calling
+user, in addition to the existing per-key statistics (`/v1/keypool/stats`).
+
+```bash
+curl "https://<worker>/v1/keypool/stats/users?period=week&granularity=day" \
+  -H "Authorization: Bearer YOUR_API_KEY"
+```
+
+| Query param | Values | Description |
+|-------------|--------|-------------|
+| `period` | `hour\|day\|week\|month` (default `day`) | Look-back window |
+| `granularity` | same | Bucket size of the returned rows (defaults to `period`) |
+| `username` | string | Admins only; regular users always get their own rows |
+
+Each row (one per bucket / user / provider / model):
+
+| Field | Meaning |
+|-------|---------|
+| `promptTokens`, `completionTokens` | Tokens in / out |
+| `cacheReadTokens`, `cacheWriteTokens` | Provider prompt-cache tokens (when reported) |
+| `requestCount` | Number of successful requests |
+| `tokensPerSecond` | Weighted decode speed: generated tokens ÷ generation time, **time to first token excluded**. `null` when no request had usable timing |
+| `avgTtftMs` | Average time to first token, in ms |
+
+**Scope:** a user sees only their own rows; an `admin` sees all members of their
+group; the legacy master token sees its own bucket. Rows are stored in a new
+`usage_by_user_hourly` SQLite table of the group's Durable Object (created
+automatically, existing key statistics are untouched). Only `/universal`
+traffic is attributed to users: the legacy proxy forwards to Cloudflare AI
+Gateway and does not observe token counts.
+
+---
+
+## 🔐 User email and model restrictions
+
+**In the vault UI**: open the **Administration** tab, select a group, then use
+**Edit** on a member to set their contact email and their allowed models
+(a "Restrict to specific models" switch plus one pattern per line, with
+`provider/*` quick-add buttons built from your vault's providers). A superadmin
+also gets a **Model limits** section per group, which caps every member. The
+**Add User** form accepts an optional email. The same settings are available
+through the API below.
+
+### Email (contact field)
+
+`email` is stored on the user record (normalised to lower case, never used for
+authentication) and accepted by `POST /v1/users`, `POST /v1/groups/:id/users`
+and `PUT /v1/groups/:id/users/:username` (`""` or `null` clears it). It is
+returned by the user list endpoints and `GET /v1/auth/me`.
+
+### Model allow-lists
+
+`allowedModels` is a list of glob patterns (`*` = any characters) matched
+against the composite id `<provider>/<modelId>`:
+
+```bash
+# Restrict a user to every Mistral model and one Groq model
+curl -X PUT https://<worker>/v1/groups/acme/users/bob \
+  -H "Authorization: Bearer ADMIN_KEY" -H "Content-Type: application/json" \
+  -d '{"allowedModels":["mistral/*","groq/llama-3.3-70b"]}'
+
+# Cap a whole group (superadmin only)
+curl -X PATCH https://<worker>/v1/groups/acme \
+  -H "Authorization: Bearer SUPERADMIN_KEY" -H "Content-Type: application/json" \
+  -d '{"allowedModels":["mistral/*","groq/*"]}'
+```
+
+| Value | Meaning |
+|-------|---------|
+| field absent / `null` | No restriction at that level |
+| `[]` | Nothing allowed |
+| list | Only matching models |
+
+The effective rule is **group AND user** (a user list can only narrow the
+group list); only a superadmin can edit the group list. Enforcement:
+
+- `/v1/keypool/universal/chat/completions` → `403` with error type `model_not_allowed`;
+  `/v1/keypool/universal/models` hides forbidden models.
+- Legacy proxy routes (`POST /<provider>/v1/...`) → `403`.
+  The legacy `GET /:provider/v1/models` listing is not filtered.
 
 ---
 
@@ -630,19 +759,67 @@ Final provider (Groq, SambaNova, etc.)
 
 ## 🛠 Development
 
-### Start local server
+### Start the local dev server (UI + Worker, live)
 
 ```bash
 npm run dev
-# Listens on http://localhost:8787
-# Automatically runs: scripts/embed-config.js -> src/lib/embedded-config.ts
+# UI and Worker are served together on http://localhost:3000
 ```
 
-### Deploy
+`npm run dev` starts one Vite dev server (see [ui/vite.config.ts](ui/vite.config.ts))
+that uses the [Cloudflare Vite plugin](https://developers.cloudflare.com/workers/vite-plugin/):
+
+- the **React UI** is served with hot module replacement;
+- the **Worker** ([src/index.ts](src/index.ts), configured by [wrangler.jsonc](wrangler.jsonc))
+  runs in workerd inside the same process and reloads when you edit `src/`;
+- KV, the `USAGE_DO` Durable Object and the rate limiter use local storage
+  (`.wrangler/state` at the repository root, shared with the `wrangler` CLI), and
+  secrets come from `.dev.vars`;
+- the UI calls the Worker on the same origin (`VAULT_URL` defaults to
+  `http://localhost:3000` in dev; set the `VAULT_URL` environment variable to
+  point the dev UI at another Worker). The port is pinned (`strictPort`).
+
+**First run (fresh checkout).** The local KV starts empty, which would make
+`GET /ai.json.enc` answer `404 Vault not found`. `npm run dev` therefore runs
+[scripts/init-dev-kv.mjs](scripts/init-dev-kv.mjs) first (`predev`): if the local
+KV has no `vault:ai.json.enc`, it seeds an **empty vault** encrypted with
+`AI_JSON_CRYPTOKEN` from `.dev.vars`. Log in to the UI with that same token (it is
+accepted as a superadmin, so no user needs to exist) and fill the vault from the
+UI. The script is idempotent (it never overwrites an existing vault), local-only
+(`--local`, it cannot reach the remote KV) and never prints the token. To start
+over, delete `.wrangler/state` and restart.
+
+How requests are routed: `/v1/*`, `/ai.json*` and `/health` always go to the
+Worker; the proxy routes (`POST /<provider>/v1/...`) are non-navigation requests
+and reach the Worker too; everything else is a static asset or a single-page-app
+route served as `index.html`.
+
+Notes for maintainers:
+
+- `wrangler dev` is no longer used (the `assets` block of `wrangler.jsonc` has no
+  `directory`: the plugin provides it). Use `npm run dev`.
+- The Node-only LLM vendor packages stubbed in `wrangler.jsonc` (`alias`) are
+  stubbed again in `ui/vite.config.ts`, because the Vite plugin ignores
+  `alias`/`define` from `wrangler.jsonc`. Keep both (and `vitest.config.mts`) in sync.
+- Dev runs with a newer `compatibility_date` than production (`DEV_COMPATIBILITY_DATE`
+  in `ui/vite.config.ts`): the dev pre-bundle of the SDK imports `node:os`, which
+  workerd only provides natively from 2025-09-15. The deployed Worker keeps the
+  date of `wrangler.jsonc`.
+
+### Build and deploy
 
 ```bash
-npm run deploy
+npm run build           # vite build: ui/dist/client (assets) + ui/dist/worker (Worker + wrangler.json)
+npm run deploy:dry-run  # build, then `wrangler deploy --dry-run` on the generated config
+npm run deploy          # build, then wrangler deploy
 ```
+
+The deployable configuration is the one **generated by the build**
+(`ui/dist/worker/wrangler.json`, a snapshot of `wrangler.jsonc` at build time):
+always deploy with `npm run deploy` (or `wrangler deploy --config
+ui/dist/worker/wrangler.json`), never with a bare `wrangler deploy`, which would
+ship the Worker without the UI. Set `UI_ONLY=1` to build the static UI alone
+(`ui/dist`), as the GitHub Pages workflow does.
 
 ### Tests
 
@@ -766,6 +943,32 @@ See `vitest.config.mts` for test configuration.
 ```bash
 npm test
 ```
+
+### Which AI vault do the tests use?
+
+The integration tests (e.g. `test/proxy.compat-and-models.test.ts`) need an AI
+vault (provider / model catalogue). It is resolved once, at startup, by
+[test/helpers/resolve-ai-config.mts](test/helpers/resolve-ai-config.mts):
+
+1. **Live vault** — when `KEYPOOL_VAULT_URL` and `KEYPOOL_LIVE_SECRET` are set
+   and the vault can be downloaded and decrypted (same variables as
+   [scripts/shell_vault.sh](scripts/shell_vault.sh)), it is used, so the tests
+   run against the real catalogue.
+2. **Sample vault** — otherwise (CI, fresh clone, offline, wrong secret) the
+   committed, secret-free [ai.sample.json](ai.sample.json) is used.
+
+The run prints `[tests] AI vault source: live|sample`. The decrypted live vault
+stays **in memory** (exposed to the tests as the virtual module
+`virtual:test-ai-config`); it is never written to disk or logged. The tests
+derive model names from the vault instead of hard-coding them, so they pass with
+either source, and they seed their own fixture users (no `users.json` needed).
+
+`ai.sample.json` mirrors the structure of a real vault (same providers,
+protocols, gateway prefixes, model usages, key tiers, crawlers and weather API)
+with fake keys (`sk-sample-…`), `@example.com` owners and a placeholder
+Cloudflare account id. If you regenerate it from a live vault, review the result
+before committing: it must contain no real key, email, account id or private
+hostname.
 
 ---
 

@@ -81,6 +81,47 @@ export interface KeyUsageStat {
 }
 
 /**
+ * One successful request attributed to a *user* (as opposed to a key).
+ * Feeds the per-user / per-model statistics (`usage_by_user_hourly`).
+ */
+export interface UserUsageEntry {
+	/** Username of the caller (the key of the `users` KV record). */
+	username: string;
+	provider: string;
+	modelId: string;
+	promptTokens: number;
+	completionTokens: number;
+	/** Prompt tokens served from the provider's cache (0 when unknown). */
+	cacheReadTokens?: number;
+	/** Prompt tokens written to the provider's cache (0 when unknown). */
+	cacheWriteTokens?: number;
+	/** Wall-clock duration of the whole upstream call, in ms. */
+	durationMs?: number;
+	/** Time to first streamed token, in ms (when it could be observed). */
+	ttftMs?: number;
+}
+
+/**
+ * Per-user, per-model statistics for one period bucket.
+ * `tokensPerSecond` is a weighted average (sum of generated tokens over sum
+ * of generation time), NOT the mean of per-request ratios, so long requests
+ * weigh proportionally more. It is null when no request had a usable timing.
+ */
+export interface UserUsageStat {
+	period: string;
+	username: string;
+	provider: string;
+	modelId: string;
+	promptTokens: number;
+	completionTokens: number;
+	cacheReadTokens: number;
+	cacheWriteTokens: number;
+	requestCount: number;
+	tokensPerSecond: number | null;
+	avgTtftMs: number | null;
+}
+
+/**
  * Result returned when migrating usage NDJSON into KV.
  */
 export interface MigrateResult {
@@ -378,6 +419,32 @@ export class UsageDbDurableObject extends DurableObject {
 			);
 		`);
 
+		// Per-user / per-model aggregates. Kept in a separate table (instead of
+		// adding a username column to usage_hourly) because SQLite cannot change
+		// a primary key in place, and usage_hourly drives key-rotation stats that
+		// must stay untouched. gen_ms / gen_tokens only cover requests whose
+		// timing was observable, so tokens/s is never diluted by untimed rows.
+		this.sql.exec(`
+			CREATE TABLE IF NOT EXISTS usage_by_user_hourly (
+				period_hour TEXT NOT NULL,
+				username TEXT NOT NULL,
+				provider TEXT NOT NULL,
+				model_id TEXT NOT NULL,
+				prompt_tokens INTEGER NOT NULL DEFAULT 0,
+				completion_tokens INTEGER NOT NULL DEFAULT 0,
+				cache_read_tokens INTEGER NOT NULL DEFAULT 0,
+				cache_write_tokens INTEGER NOT NULL DEFAULT 0,
+				request_count INTEGER NOT NULL DEFAULT 0,
+				gen_ms INTEGER NOT NULL DEFAULT 0,
+				gen_tokens INTEGER NOT NULL DEFAULT 0,
+				ttft_ms_sum INTEGER NOT NULL DEFAULT 0,
+				ttft_count INTEGER NOT NULL DEFAULT 0,
+				updated_at INTEGER NOT NULL,
+				PRIMARY KEY (period_hour, username, provider, model_id)
+			);
+		`);
+		this.sql.exec(`CREATE INDEX IF NOT EXISTS idx_usage_by_user_period ON usage_by_user_hourly(period_hour);`);
+
 		// Indexes for faster queries
 		this.sql.exec(`CREATE INDEX IF NOT EXISTS idx_usage_hourly_period ON usage_hourly(period_hour);`);
 		this.sql.exec(`CREATE INDEX IF NOT EXISTS idx_errors_hourly_period ON errors_hourly(period_hour);`);
@@ -421,6 +488,134 @@ export class UsageDbDurableObject extends DurableObject {
 			entry.completionTokens,
 			now,
 		);
+	}
+
+	/**
+	 * Record a successful request attributed to a user (per-user/per-model stats).
+	 *
+	 * Generation time excludes the time to first token when it is known, so
+	 * tokens/s reflects the decode speed rather than queueing + prefill latency.
+	 */
+	async recordUserUsage(entry: UserUsageEntry): Promise<void> {
+		const period = getHourBucketLabel();
+		const now = Date.now();
+
+		const hasTiming = typeof entry.durationMs === "number" && entry.durationMs > 0;
+		const hasTtft = hasTiming && typeof entry.ttftMs === "number" && entry.ttftMs >= 0 && entry.ttftMs < entry.durationMs!;
+		// Decode time: total minus prefill when TTFT is known, else total.
+		const genMs = hasTiming ? Math.round(hasTtft ? entry.durationMs! - entry.ttftMs! : entry.durationMs!) : 0;
+		const genTokens = hasTiming ? entry.completionTokens : 0;
+
+		this.sql.exec(
+			`
+			INSERT INTO usage_by_user_hourly (
+				period_hour, username, provider, model_id,
+				prompt_tokens, completion_tokens, cache_read_tokens, cache_write_tokens,
+				request_count, gen_ms, gen_tokens, ttft_ms_sum, ttft_count, updated_at
+			)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?)
+			ON CONFLICT(period_hour, username, provider, model_id)
+			DO UPDATE SET
+				prompt_tokens = prompt_tokens + excluded.prompt_tokens,
+				completion_tokens = completion_tokens + excluded.completion_tokens,
+				cache_read_tokens = cache_read_tokens + excluded.cache_read_tokens,
+				cache_write_tokens = cache_write_tokens + excluded.cache_write_tokens,
+				request_count = request_count + 1,
+				gen_ms = gen_ms + excluded.gen_ms,
+				gen_tokens = gen_tokens + excluded.gen_tokens,
+				ttft_ms_sum = ttft_ms_sum + excluded.ttft_ms_sum,
+				ttft_count = ttft_count + excluded.ttft_count,
+				updated_at = excluded.updated_at
+			`,
+			period,
+			entry.username,
+			entry.provider,
+			entry.modelId,
+			entry.promptTokens,
+			entry.completionTokens,
+			entry.cacheReadTokens ?? 0,
+			entry.cacheWriteTokens ?? 0,
+			genMs,
+			genTokens,
+			hasTtft ? Math.round(entry.ttftMs!) : 0,
+			hasTtft ? 1 : 0,
+			now,
+		);
+	}
+
+	/**
+	 * Per-user / per-model statistics, aggregated by the requested granularity.
+	 *
+	 * @param period      Look-back window (hour|day|week|month).
+	 * @param granularity Bucket size of the returned rows (defaults to `period`).
+	 * @param username    Optional filter; when set only that user's rows are returned.
+	 */
+	async getUserUsageStats(
+		period: UsagePeriod,
+		granularity?: Granularity,
+		username?: string,
+	): Promise<UserUsageStat[]> {
+		const cutoffHour = formatPeriodLabel(periodCutoffMs(period), "hour");
+		const labelGranularity = granularity || period;
+
+		const cursor = username
+			? this.sql.exec(
+					`SELECT * FROM usage_by_user_hourly WHERE period_hour >= ? AND username = ?`,
+					cutoffHour,
+					username,
+				)
+			: this.sql.exec(`SELECT * FROM usage_by_user_hourly WHERE period_hour >= ?`, cutoffHour);
+
+		// Accumulate raw sums first; ratios are computed once at the end.
+		interface Acc extends UserUsageStat { genMs: number; genTokens: number; ttftSum: number; ttftCount: number }
+		const map = new Map<string, Acc>();
+		for (const row of cursor) {
+			const label = formatPeriodLabel(parseHourBucket(row.period_hour), labelGranularity);
+			const mapKey = `${label}\x00${row.username}\x00${row.provider}\x00${row.model_id}`;
+			let acc = map.get(mapKey);
+			if (!acc) {
+				acc = {
+					period: label,
+					username: row.username,
+					provider: row.provider,
+					modelId: row.model_id,
+					promptTokens: 0,
+					completionTokens: 0,
+					cacheReadTokens: 0,
+					cacheWriteTokens: 0,
+					requestCount: 0,
+					tokensPerSecond: null,
+					avgTtftMs: null,
+					genMs: 0,
+					genTokens: 0,
+					ttftSum: 0,
+					ttftCount: 0,
+				};
+				map.set(mapKey, acc);
+			}
+			acc.promptTokens += row.prompt_tokens;
+			acc.completionTokens += row.completion_tokens;
+			acc.cacheReadTokens += row.cache_read_tokens;
+			acc.cacheWriteTokens += row.cache_write_tokens;
+			acc.requestCount += row.request_count;
+			acc.genMs += row.gen_ms;
+			acc.genTokens += row.gen_tokens;
+			acc.ttftSum += row.ttft_ms_sum;
+			acc.ttftCount += row.ttft_count;
+		}
+
+		return Array.from(map.values())
+			.map(({ genMs, genTokens, ttftSum, ttftCount, ...stat }) => ({
+				...stat,
+				tokensPerSecond: genMs > 0 ? Math.round((genTokens / (genMs / 1000)) * 10) / 10 : null,
+				avgTtftMs: ttftCount > 0 ? Math.round(ttftSum / ttftCount) : null,
+			}))
+			.sort((a, b) =>
+				b.period.localeCompare(a.period) ||
+				a.username.localeCompare(b.username) ||
+				a.provider.localeCompare(b.provider) ||
+				a.modelId.localeCompare(b.modelId),
+			);
 	}
 
 	/**
@@ -840,6 +1035,7 @@ export class UsageDbDurableObject extends DurableObject {
 		this.sql.exec(`DELETE FROM usage_hourly`);
 		this.sql.exec(`DELETE FROM errors_hourly`);
 		this.sql.exec(`DELETE FROM imported_events`);
+		this.sql.exec(`DELETE FROM usage_by_user_hourly`);
 
 		return freed;
 	}
@@ -931,6 +1127,52 @@ export async function recordUsage(
 		await stub.recordUsage(entry);
 	} catch (e) {
 		console.error("[usage-db] Failed to record usage:", e);
+	}
+}
+
+/**
+ * Record a successful request attributed to a user (per-user/per-model stats).
+ * Best-effort, like `recordUsage`: a failure never breaks the request.
+ *
+ * @param usageDo - Durable Object namespace
+ * @param statsId - Stats bucket identifier (`group:<id>` or legacy token)
+ * @param entry - Username, model, tokens and optional timing
+ */
+export async function recordUserUsage(
+	usageDo: DurableObjectNamespace,
+	statsId: string,
+	entry: UserUsageEntry,
+): Promise<void> {
+	try {
+		const stub = await getUsageStub(usageDo, statsId);
+		await stub.recordUserUsage(entry);
+	} catch (e) {
+		console.error("[usage-db] Failed to record user usage:", e);
+	}
+}
+
+/**
+ * Read per-user / per-model statistics for a stats bucket.
+ *
+ * @param usageDo - Durable Object namespace
+ * @param statsId - Stats bucket identifier (`group:<id>` or legacy token)
+ * @param period - Look-back window
+ * @param granularity - Bucket size of the returned rows
+ * @param username - Optional filter on a single user
+ */
+export async function getUserUsageStats(
+	usageDo: DurableObjectNamespace,
+	statsId: string,
+	period: UsagePeriod,
+	granularity?: Granularity,
+	username?: string,
+): Promise<UserUsageStat[]> {
+	try {
+		const stub = await getUsageStub(usageDo, statsId);
+		return await stub.getUserUsageStats(period, granularity, username);
+	} catch (e) {
+		console.error("[usage-db] Failed to get user usage stats:", e);
+		return [];
 	}
 }
 

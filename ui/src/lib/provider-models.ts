@@ -34,6 +34,14 @@
 
 import type { AiModel, AiModalityInput, AiModalityOutput, AiProvider } from '../types/ai-config';
 import {ApiService} from './api';
+import {
+  NGC_MAX_PAGES,
+  buildNgcFreeEndpointsUrl,
+  capabilitiesFromLabels,
+  matchFreeModels,
+  parseNgcFreeEndpoints,
+  type NgcFreeEndpoint,
+} from './nvidia-catalog';
 
 /** Providers whose public APIs are explicitly handled by this file. */
 export type SupportedDiscoveryProvider =
@@ -46,7 +54,8 @@ export type SupportedDiscoveryProvider =
   | 'openrouter'
   | 'openai'
   | 'morph'
-  | 'cohere';
+  | 'cohere'
+  | 'nvidia';
 
 /**
  * Result returned to the UI after a provider catalogue has been normalized.
@@ -73,7 +82,8 @@ type JsonRecord = Record<string, unknown>;
  * @param provider - The full provider configuration object.
  * @param apiKey - The API key used to authenticate the discovery request.
  * @param previousModels - The existing models, used to preserve priority ordering.
- * @param freeOnly - When true, restrict to free-tier models (currently only OpenRouter uses this).
+ * @param freeOnly - When true, restrict to free-tier models (OpenRouter: `:free` ids;
+ *   NVIDIA: "Free Endpoint" preview models of the NGC catalogue).
  * @returns A promise resolving to the normalized models and any notes for the user.
  * @throws If the provider's API request fails or returns an error.
  */
@@ -103,6 +113,11 @@ export async function discoverProviderModels(
       return withStablePriority(await fetchMorphModels(provider, apiKey), previousModels);
     case 'cohere':
       return withStablePriority(await fetchCohereModels(provider, apiKey), previousModels);
+    case 'nvidia':
+      return withStablePriority(
+        await fetchNvidiaModels(provider, apiKey, previousModels, freeOnly),
+        previousModels,
+      );
     case 'groq':
     case 'sambanova':
       return withStablePriority(
@@ -121,6 +136,19 @@ export async function discoverProviderModels(
  */
 export function canDiscoverProviderModels(providerId: string, provider: AiProvider): boolean {
   return isSupportedDiscoveryProvider(canonicalProviderId(providerId, provider));
+}
+
+/**
+ * Returns true when the provider has a "free models only" refresh
+ * (OpenRouter and NVIDIA). The UI uses it to show **Refresh free from API**.
+ *
+ * @param providerId - The ID of the provider to check.
+ * @param provider - The provider configuration object.
+ * @returns True if `discoverProviderModels(..., freeOnly = true)` is meaningful.
+ */
+export function canDiscoverFreeProviderModels(providerId: string, provider: AiProvider): boolean {
+  const known = canonicalProviderId(providerId, provider);
+  return known === 'openrouter' || known === 'nvidia';
 }
 
 /**
@@ -172,6 +200,7 @@ function canonicalProviderId(
   if (haystack.includes('groq')) return 'groq';
   if (haystack.includes('morphllm') || /\bmorph\b/.test(haystack)) return 'morph';
   if (haystack.includes('cohere')) return 'cohere';
+  if (haystack.includes('nvidia')) return 'nvidia';
   if (haystack.includes('poolside')) return 'poolside'; // Poolside is OpenAI-compatible  
   return 'openai';
 }
@@ -184,7 +213,7 @@ function canonicalProviderId(
  */
 function isSupportedDiscoveryProvider(providerId: string): providerId is SupportedDiscoveryProvider {
   return [
-    'groq', 'sambanova', 'anthropic', 'gemini', 'mistral', 'openrouter', 'openai', 'morph', 'cohere', 'poolside'
+    'groq', 'sambanova', 'anthropic', 'gemini', 'mistral', 'openrouter', 'openai', 'morph', 'cohere', 'poolside', 'nvidia'
   ].includes(providerId);
 }
 
@@ -517,6 +546,148 @@ async function fetchOpenRouterModels(
     models,
     notes: freeOnly ? ['Only models with ":free" in their name have been synchronized.'] : [],
   };
+}
+
+/**
+ * Fetches JSON through the Worker's `/v1/keypool/corsproxy`.
+ *
+ * Used for endpoints that do not send CORS headers (NVIDIA). The caller is
+ * authenticated to the Worker with `X-Proxy-Authorization` (the vault session
+ * token). When `upstreamAuthorization` is given it is sent as `Authorization`,
+ * which the Worker forwards to the target only if both headers are present.
+ *
+ * @param target - The absolute URL to reach through the proxy.
+ * @param providerName - Human-readable provider name for error messages.
+ * @param upstreamAuthorization - Optional `Authorization` header value for the target.
+ * @returns The parsed JSON response body.
+ */
+async function fetchJsonViaCorsProxy(
+  target: string,
+  providerName: string,
+  upstreamAuthorization?: string,
+): Promise<unknown> {
+  const sessionToken = ApiService.getToken();
+  if (!sessionToken) throw new Error(`${providerName}: not signed in to the vault`);
+
+  const url = new URL(`${import.meta.env.VAULT_URL}/v1/keypool/corsproxy`);
+  url.searchParams.set('url', target);
+  return fetchJson(
+    url,
+    {
+      headers: {
+        'X-Proxy-Authorization': `Bearer ${sessionToken}`,
+        ...(upstreamAuthorization ? { Authorization: upstreamAuthorization } : {}),
+      },
+    },
+    providerName,
+  );
+}
+
+/**
+ * Reads the NVIDIA "Free Endpoint" (preview) list from the NGC catalogue,
+ * following pagination.
+ *
+ * @returns The free endpoints, de-duplicated by the parser.
+ */
+async function fetchNvidiaFreeEndpoints(): Promise<NgcFreeEndpoint[]> {
+  const all: NgcFreeEndpoint[] = [];
+  for (let page = 0; page < NGC_MAX_PAGES; page++) {
+    const payload = await fetchJsonViaCorsProxy(buildNgcFreeEndpointsUrl(page), 'nvidia catalogue');
+    const entries = parseNgcFreeEndpoints(payload);
+    all.push(...entries);
+    const totalPages = (payload as { resultPageTotal?: unknown })?.resultPageTotal;
+    if (typeof totalPages !== 'number' || page + 1 >= totalPages || entries.length === 0) break;
+  }
+  return all;
+}
+
+/**
+ * Fetches and normalizes models from NVIDIA's OpenAI-compatible API, optionally
+ * restricted to the free ("preview") endpoints of the NGC catalogue.
+ *
+ * `/v1/models` only returns ids, so:
+ *  - a model already present in the vault keeps its curated metadata (context
+ *    window, output limit, modalities, tags…) — a refresh must never wipe it;
+ *  - a new model gets modalities/capabilities inferred from its id and, for free
+ *    models, from the NGC catalogue labels. Its limits are unknown (0): the
+ *    result notes tell the user to fill them in.
+ * Models that cannot be served by the chat/embedding routes (rerankers,
+ * moderation) are skipped, like for the other providers.
+ *
+ * @param provider - The provider configuration (endpoint override).
+ * @param apiKey - The NVIDIA API key, forwarded to NVIDIA through the proxy.
+ * @param previousModels - Existing vault models, whose metadata is preserved.
+ * @param freeOnly - When true, keep only free endpoints of the NGC catalogue.
+ * @returns Normalized model discovery result.
+ */
+async function fetchNvidiaModels(
+  provider: AiProvider,
+  apiKey: string,
+  previousModels: AiModel[],
+  freeOnly = false,
+): Promise<ProviderModelDiscoveryResult> {
+  const payload = await fetchJsonViaCorsProxy(
+    modelsUrl(provider, 'https://integrate.api.nvidia.com/v1').toString(),
+    'nvidia',
+    `Bearer ${apiKey}`,
+  );
+  const apiIds = arrayFromData(payload).map((item) => stringField(item, 'id')).filter(Boolean);
+
+  const freeByModel = freeOnly
+    ? matchFreeModels(apiIds, await fetchNvidiaFreeEndpoints())
+    : new Map<string, NgcFreeEndpoint>();
+  const candidateIds = freeOnly ? apiIds.filter((id) => freeByModel.has(id)) : apiIds;
+
+  const previousById = new Map(previousModels.map((m) => [m.id, m]));
+  let withoutLimits = 0;
+
+  const models = candidateIds
+    .map((id): AiModel | null => {
+      // Keep curated metadata of models the vault already knows.
+      const known = previousById.get(id);
+      if (known) return { ...known };
+
+      const labelCaps = capabilitiesFromLabels(freeByModel.get(id)?.labels ?? []);
+      const inferredUsage = inferUsageFromId(id);
+      if (inferredUsage === null) return null; // reranker / moderation
+
+      const { usage, inputModalities, outputModalities } = inferModalitiesFromId(
+        id,
+        labelCaps.embedding ? 'embedding' : inferredUsage === 'embedding' ? 'embedding' : 'chat',
+      );
+      const inputs: AiModalityInput[] =
+        labelCaps.multimodal && !inputModalities.includes('image')
+          ? [...inputModalities, 'image']
+          : inputModalities;
+      withoutLimits++;
+      return model(
+        id,
+        usage,
+        0,
+        0,
+        null,
+        inputs,
+        outputModalities,
+        inputs.includes('image') || undefined,
+        undefined,
+        undefined,
+        labelCaps.reasoning || undefined,
+      );
+    })
+    .filter((m): m is AiModel => m !== null);
+
+  const notes: string[] = [];
+  if (freeOnly) {
+    notes.push(
+      `Only NVIDIA "Free Endpoint" models callable through the API were kept (${models.length} of ${apiIds.length}).`,
+    );
+  }
+  if (withoutLimits > 0) {
+    notes.push(
+      `NVIDIA /v1/models returns no limits: ${withoutLimits} new model(s) have a context window of 0 — set it manually.`,
+    );
+  }
+  return { models, notes };
 }
 
 /**

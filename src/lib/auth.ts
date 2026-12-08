@@ -35,6 +35,10 @@ export interface UserContext {
   groupName?: string;
   /** Resolved group record (avoids a second KV read downstream). */
   group?: GroupRecord;
+  /** Contact email of the user, when registered. */
+  email?: string;
+  /** Per-user model allow-list (see lib/model-access.ts). Undefined = unrestricted. */
+  allowedModels?: string[];
 }
 
 /** True for roles allowed to manage users and vault content. */
@@ -86,6 +90,8 @@ export async function getUserContext(
           groupId: record.groupId,
           groupName: group?.name,
           group,
+          email: record.email,
+          allowedModels: record.allowedModels,
         };
       }
 
@@ -94,6 +100,8 @@ export async function getUserContext(
         vaultId: record.vaultId || 'legacy',
         role,
         isLegacy: !record.vaultId,
+        email: record.email,
+        allowedModels: record.allowedModels,
       };
     }
   }

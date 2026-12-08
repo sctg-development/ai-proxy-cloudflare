@@ -17,17 +17,39 @@
 // SOFTWARE.
 //
 // run with `AI_JSON_CRYPTOKEN=04e…d79 npm test`
+// Set KEYPOOL_VAULT_URL and KEYPOOL_LIVE_SECRET to run against the live vault;
+// without them (or if it cannot be fetched/decrypted) ai.sample.json is used.
 
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { env, SELF, reset } from 'cloudflare:test';
 
-import aiConfig from '../ai.json';
-import users from '../users.json';
+// The vault is resolved by vitest.config.mts: the live vault when
+// KEYPOOL_VAULT_URL + KEYPOOL_LIVE_SECRET allow fetching it, otherwise the
+// committed ai.sample.json. Neither the live vault nor any user file needs to
+// exist on disk.
+import aiConfig from 'virtual:test-ai-config';
 
 const AI_JSON_ENC_KV_KEY = 'vault:ai.json.enc';
 
 type UsersMap = Record<string, { key: string }>;
 type AiConfigType = typeof aiConfig;
+
+/**
+ * Users seeded in KV for these tests. Deterministic fixtures: no real user
+ * file is needed (the former users.json held real tokens and was git-ignored).
+ */
+const usersMap: UsersMap = { user094: { key: 'test-user094-token' } };
+
+/**
+ * Id of the first chat model of a provider in the vault under test.
+ * The legacy-route tests used to hard-code model names that only existed in
+ * one particular vault; deriving them keeps the tests valid for any vault.
+ */
+function firstChatModelId(providerKey: string): string {
+  const model = aiConfig.providers[providerKey]?.models.find((m) => (m.usage ?? 'chat') === 'chat');
+  if (!model) throw new Error(`Test vault has no chat model for provider '${providerKey}'`);
+  return model.id;
+}
 
 /**
  * Converts a Uint8Array of bytes to a base64-encoded string.
@@ -139,13 +161,8 @@ function isProxyRoutableUsage(usage: AiConfigType['providers'][string]['models']
 
 describe('ai-proxy worker compatibility and model routing', () => {
   const originalFetch = globalThis.fetch;
-  const usersMap = users as UsersMap;
-  const validUserToken = usersMap.user094?.key;
+  const validUserToken = usersMap.user094.key;
   const cryptoToken = String((env as { AI_JSON_CRYPTOKEN?: string }).AI_JSON_CRYPTOKEN ?? '');
-
-  if (!validUserToken) {
-    throw new Error('Expected users.json to contain user094 token for compatibility tests');
-  }
 
   beforeAll(async () => {
     await reset();
@@ -227,7 +244,7 @@ describe('ai-proxy worker compatibility and model routing', () => {
         'Authorization': `Bearer ${validUserToken}`,
         'X-Host-Final': 'api.groq.com',
       },
-      body: JSON.stringify(buildLegacyBody('meta-llama/llama-4-scout-17b-16e-instruct')),
+      body: JSON.stringify(buildLegacyBody(firstChatModelId('groq'))),
     });
 
     const res = await SELF.fetch(req);
@@ -243,7 +260,7 @@ describe('ai-proxy worker compatibility and model routing', () => {
     expect(outboundUrl).toContain('/v1/');
     expect(outboundUrl).toContain('/compat/chat/completions');
     // Verify model name is prefixed with provider for gateway routing
-    expect(outboundBody.model).toBe('groq/meta-llama/llama-4-scout-17b-16e-instruct');
+    expect(outboundBody.model).toBe(`groq/${firstChatModelId('groq')}`);
   });
 
   it('reste compatible avec /v1/chat/completions (X-Host-Final: api.sambanova.ai)', async () => {
@@ -254,7 +271,7 @@ describe('ai-proxy worker compatibility and model routing', () => {
         'Authorization': `Bearer ${validUserToken}`,
         'X-Host-Final': 'api.sambanova.ai',
       },
-      body: JSON.stringify(buildLegacyBody('Meta-Llama-3.3-70B-Instruct')),
+      body: JSON.stringify(buildLegacyBody(firstChatModelId('sambanova'))),
     });
 
     const res = await SELF.fetch(req);
@@ -266,7 +283,7 @@ describe('ai-proxy worker compatibility and model routing', () => {
     const outboundBody = JSON.parse(String(gatewayCall[1]?.body));
 
     // Verify model is prefixed with custom-sambanova/ for gateway routing
-    expect(outboundBody.model).toBe('custom-sambanova/Meta-Llama-3.3-70B-Instruct');
+    expect(outboundBody.model).toBe(`custom-sambanova/${firstChatModelId('sambanova')}`);
   });
 
   it('route tous les modèles déclarés dans ai.json via la gateway avec préfixe provider', async () => {
@@ -458,7 +475,7 @@ describe('ai-proxy worker compatibility and model routing', () => {
         'Authorization': 'Bearer invalid-token',
         'X-Host-Final': 'api.groq.com',
       },
-      body: JSON.stringify(buildLegacyBody('meta-llama/llama-4-scout-17b-16e-instruct')),
+      body: JSON.stringify(buildLegacyBody(firstChatModelId('groq'))),
     });
 
     const res = await SELF.fetch(req);

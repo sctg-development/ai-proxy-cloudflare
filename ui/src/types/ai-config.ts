@@ -195,6 +195,18 @@ export interface UserRecord {
   role?: UserRole;
   /** Multi-group: ID of the group this user belongs to. Takes precedence over vaultId. */
   groupId?: string;
+  /**
+   * Contact email of the user (informational; used for future alerts/reports).
+   * Never used for authentication.
+   */
+  email?: string;
+  /**
+   * Model allow-list for this user. Entries are glob patterns matched against
+   * the composite model id `<provider>/<modelId>` (e.g. `mistral/*`,
+   * `groq/llama-3.3-70b`). Absent = no per-user restriction; an empty array
+   * means "no model allowed". See lib/model-access.ts.
+   */
+  allowedModels?: string[];
 }
 
 /**
@@ -214,6 +226,12 @@ export interface GroupRecord {
    * encrypted with AI_JSON_CRYPTOKEN instead of a derived secret.
    */
   legacy?: boolean;
+  /**
+   * Model allow-list applied to every member of the group (same pattern
+   * syntax as `UserRecord.allowedModels`). A user's own list can only narrow
+   * it further: the effective rule is group AND user.
+   */
+  allowedModels?: string[];
 }
 
 
