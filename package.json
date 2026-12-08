@@ -16,9 +16,9 @@
     "typegen": "wrangler types"
   },
   "dependencies": {
-    "@sctg/cline-llms": "^4.0.0-beta.20261208074507",
-    "@sctg/cline-sdk": "^4.0.0-beta.20261208074507",
-    "@sctg/cline-shared": "^4.0.0-beta.20261208074507",
+    "@sctg/cline-llms": "^4.0.0-beta.20261208184934",
+    "@sctg/cline-sdk": "^4.0.0-beta.20261208184934",
+    "@sctg/cline-shared": "^4.0.0-beta.20261208184934",
     "hono": "^4.13.24"
   },
   "devDependencies": {
