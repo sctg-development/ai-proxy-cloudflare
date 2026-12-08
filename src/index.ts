@@ -1404,6 +1404,12 @@ app.route("/v1/groups", groupsRouter);
 
 // ── Universal OpenAI-compatible proxy (SDK keypoollive) ───────────────
 app.route("/v1/keypool/universal", universalRouter);
+// Alias for OpenAI-style clients (e.g. Tolgee) that take a "base URL" and
+// unconditionally append "/v1/chat/completions" or "/v1/models" to it. With the
+// base URL set to /v1/keypool/universal they request
+// /v1/keypool/universal/v1/chat/completions, which would otherwise 404.
+// Mounting the same router twice avoids duplicating any handler or auth logic.
+app.route("/v1/keypool/universal/v1", universalRouter);
 
 /**
  * Main API endpoint — handles both legacy and new request formats.
