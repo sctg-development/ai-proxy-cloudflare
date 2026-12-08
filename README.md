@@ -288,6 +288,48 @@ curl -X GET https://ai-proxy.inet.pp.ua/ai.json \
 
 ---
 
+## 🌐 Universal OpenAI-compatible endpoint (`/v1/keypool/universal`)
+
+An OpenAI-compatible proxy backed by the Cline SDK `keypoollive` provider
+(implemented in [src/routes/universal.ts](src/routes/universal.ts)). The caller
+authenticates with their **personal API key**; the Worker decrypts the caller's
+vault server-side, rotates the provider keys, translates the request to the
+target LLM's native protocol and feeds the usage statistics.
+
+| Method | Path | Description |
+|--------|------|-------------|
+| `GET`  | `/v1/keypool/universal/models` | OpenAI-style model list of the caller's vault |
+| `POST` | `/v1/keypool/universal/chat/completions` | Chat completions (streaming and non-streaming) |
+
+### Model IDs
+
+Models use the composite format `<vaultProvider>/<modelId>`, e.g.
+`mistral/devstral-latest`. A model without a `/` is rejected with a `400`.
+
+### Clients that append `/v1/...` to the base URL (Tolgee, etc.)
+
+Many OpenAI-compatible clients (Tolgee, for instance) take a *base URL* and
+unconditionally append `/v1/chat/completions` (or `/v1/models`) to it. To
+support them, the same router is also mounted under
+`/v1/keypool/universal/v1`, so **both** forms are served:
+
+| Client configuration | Resulting request |
+|----------------------|-------------------|
+| Base URL `https://<worker>/v1/keypool/universal` (client appends `/v1/chat/completions`) | `/v1/keypool/universal/v1/chat/completions` ✅ |
+| Direct call | `/v1/keypool/universal/chat/completions` ✅ |
+
+Both paths share the same handlers and authentication, so behaviour is
+identical. Set the client's server URL to `https://<worker>/v1/keypool/universal`.
+
+```bash
+curl https://<worker>/v1/keypool/universal/v1/chat/completions \
+  -H "Authorization: Bearer YOUR_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"model":"mistral/devstral-latest","messages":[{"role":"user","content":"Hello"}]}'
+```
+
+---
+
 ## 🐚 Shell Vault Helper (`scripts/shell_vault.sh`)
 
 A portable Bash/Zsh script to fetch and decrypt provider API keys from the vault directly in your terminal. Requires: `curl`, `openssl`, `jq`.
